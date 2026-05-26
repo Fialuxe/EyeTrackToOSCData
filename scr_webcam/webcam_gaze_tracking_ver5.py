@@ -1,6 +1,20 @@
 """
-webcam_gaze_tracking_ver5.py  ── 3-D Eyeball Sphere Model Build
+webcam_gaze_tracking_ver5.py  ── 3-D Eyeball Sphere Model + Reliability Signal
 =================================================
+[Reliability Signal — added per CoGaze paper (Section 3)]
+  - ReliabilityEstimator: computes r ∈ [0,1] from two complementary sources:
+    (1) Velocity variance of sphere-model gaze angles over N=12 frame rolling
+        window (200 ms at 60 Hz, consistent with Salvucci & Goldberg minimum
+        fixation duration). Low variance → stable fixation → r↑.
+    (2) Cross-model angular disagreement between L2CS-Net (appearance CNN) and
+        MediaPipe sphere model (geometry), both projected into head-local frame.
+        Agreement → r↑; divergence → r↓.
+    Both components normalized per user by 95th-percentile of the calibration
+    session distribution and combined as weighted sum (default 0.5/0.5).
+  - OSC message updated: /gaze [fx, fy, r] (r is 3rd element; OSC receivers
+    that only read the first two values are unaffected).
+  - Reliability normalization saved to / loaded from calibration file.
+
 Improvements over webcam_gaze_tracking_ver4.py:
 
 [Estimation Quality — Sphere Model]
@@ -75,6 +89,7 @@ Improvements over webcam_gaze_tracker_opt.py:
   - EAR adaptive threshold requires >= 30 history frames before activating (was 15)
   - BBoxStabilizer alpha raised to 0.40 (was 0.20) — face crop tracks faster
 """
+print("Loading, please wait...")
 import warnings
 warnings.filterwarnings("ignore", message="SymbolDatabase.GetPrototype")
 
@@ -208,21 +223,32 @@ FACE_OVAL_IDS = [10,338,297,332,284,251,389,356,454,323,361,288,
 # Define contours of face mesh
 # Uses frozenset to ensure fast lookups
 FACEMESH_CONTOURS = frozenset([
+    #-------------------------------------Face Oval (顔の輪郭)---------------------------------
     (10,338),(338,297),(297,332),(332,284),(284,251),(251,389),(389,356),
     (356,454),(454,323),(323,361),(361,288),(288,397),(397,365),(365,379),
     (379,378),(378,400),(400,377),(377,152),(152,148),(148,176),(176,149),
     (149,150),(150,136),(136,172),(172,58),(58,132),(132,93),(93,234),
-    (234,127),(127,162),(162,21),(21,54),(54,103),(103,67),(67,109),(109,10),
+    (234,127),(127,162),(162,21),(21,54),(54,103),(103,67),(67,109),(109,10), 
+
+    #-------------------------------------Right Eye (右目)---------------------------------
     (33,7),(7,163),(163,144),(144,145),(145,153),(153,154),(154,155),
     (155,133),(133,173),(173,157),(157,158),(158,159),(159,160),(160,161),
     (161,246),(246,33),
+
+    #-------------------------------------Left Eye (左目)--------------------------------
     (362,382),(382,381),(381,380),(380,374),(374,373),(373,390),(390,249),
     (249,263),(263,466),(466,388),(388,387),(387,386),(386,385),(385,384),
     (384,398),(398,362),
+
+    #-------------------------------------Lips (唇・口)--------------------------------
     (61,146),(146,91),(91,181),(181,84),(84,17),(17,314),(314,405),(405,321),
     (321,375),(375,291),(291,409),(409,270),(270,269),(269,267),(267,0),
     (0,37),(37,39),(39,40),(40,185),(185,61),
+
+    #-------------------------------------Right Eyebrow (右眉)--------------------------------
     (46,53),(53,52),(52,65),(65,55),(55,70),(70,63),(63,105),(105,66),(66,107),(107,46),
+
+    #-------------------------------------Left Eyebrow (左眉)--------------------------------
     (276,283),(283,282),(282,295),(295,285),(285,300),(300,293),(293,334),
     (334,296),(296,336),(336,276),
 ])
@@ -241,10 +267,13 @@ L_IRIS_RING = [468, 469, 470, 471, 472]
 R_IRIS_RING = [473, 474, 475, 476, 477]
 
 # Eye-socket landmarks used to estimate the 3-D eyeball centre (C_eye).
-# Layout: [outer corner, inner corner, upper-lid mid, lower-lid mid]
-# All 4 landmarks are averaged for noise robustness.
-L_SOCKET_IDX = np.array([33,  133, 159, 145], dtype=np.int32)
-R_SOCKET_IDX = np.array([263, 362, 386, 374], dtype=np.int32)
+# Only the canthal corners (outer / inner) are used — they are anchored to the
+# bony orbit and do NOT move when the eye rotates vertically.
+# The eyelid-midpoint landmarks (159, 145 / 386, 374) were previously included
+# but they track the iris edge as the eye moves up/down, making C_eye[1]
+# partially follow the iris and systematically underestimating vertical gaze angle.
+L_SOCKET_IDX = np.array([33,  133], dtype=np.int32)   # outer, inner canthi (left)
+R_SOCKET_IDX = np.array([263, 362], dtype=np.int32)   # outer, inner canthi (right)
 
 # Landmarks on the face plane surface (not protruding, expression-stable).
 # Used for SVD-based face normal estimation — more robust than 4-point cross product.
@@ -583,6 +612,121 @@ class AdaptiveEMAFilter:
 
 
 # ──────────────────────────────────────────────────────────────────────
+# ReliabilityEstimator
+# ──────────────────────────────────────────────────────────────────────
+class ReliabilityEstimator:
+    """Computes gaze reliability r ∈ [0, 1] from two complementary sources.
+
+    Component 1 — temporal stability (velocity variance):
+        Variance of frame-to-frame sphere-model angle displacement over a
+        rolling N_WINDOW=12-frame window (200 ms at 60 Hz, per Salvucci &
+        Goldberg minimum fixation duration). Stable fixation → low variance
+        → r↑; noise-driven drift → high variance → r↓.
+
+    Component 2 — cross-model consistency (L2CS vs sphere):
+        Angular disagreement between L2CS-Net and the MediaPipe sphere model,
+        both projected into head-local frame. When two structurally different
+        estimators agree the estimate is treated as reliable; when they diverge
+        reliability is lower. Provides a signal-level validity check independent
+        of temporal dynamics.
+
+    Both components are normalized by the 95th-percentile of their distribution
+    collected during the calibration session (per-user).  Combined:
+        r = 1 − (w_vel · vel_norm + w_con · dis_norm)
+    """
+    N_WINDOW = 12   # 200 ms at 60 Hz
+
+    def __init__(self, w_velocity: float = 0.5, w_consistency: float = 0.5):
+        self.w_vel = w_velocity
+        self.w_con = w_consistency
+        self._angle_history: deque = deque(maxlen=self.N_WINDOW)
+        self._calib_vel: list = []
+        self._calib_dis: list = []
+        # Conservative defaults — overwritten after finalize_normalization()
+        self._p95_vel: float = 4.0    # deg² typical webcam fixation noise
+        self._p95_dis: float = 8.0    # deg  typical L2CS–sphere gap
+        self.is_normalized: bool = False
+
+    @staticmethod
+    def _sphere_avg(dbg) -> 'tuple[float, float] | None':
+        """Average sphere-model yaw/pitch across both eyes; None if unavailable."""
+        sl = getattr(dbg, 'sphere_l', None)
+        sr = getattr(dbg, 'sphere_r', None)
+        if sl is None and sr is None:
+            return None
+        yaws    = [s['yaw']   for s in (sl, sr) if s is not None]
+        pitches = [s['pitch'] for s in (sl, sr) if s is not None]
+        return float(np.mean(yaws)), float(np.mean(pitches))
+
+    def _vel_variance(self) -> float:
+        if len(self._angle_history) < 2:
+            return 0.0
+        h = list(self._angle_history)
+        vels = [math.hypot(h[i+1][0] - h[i][0], h[i+1][1] - h[i][1])
+                for i in range(len(h) - 1)]
+        return float(np.var(vels))
+
+    # ── calibration phase ───────────────────────────────────────────────
+    def add_calibration_sample(self, dbg) -> None:
+        """Collect one sample during calibration for 95th-percentile normalization."""
+        sphere = self._sphere_avg(dbg)
+        if sphere is None:
+            return
+        self._angle_history.append(sphere)
+        self._calib_vel.append(self._vel_variance())
+        disagreement = math.sqrt(
+            (dbg.world_yaw   - sphere[0]) ** 2 +
+            (dbg.world_pitch - sphere[1]) ** 2
+        )
+        self._calib_dis.append(disagreement)
+
+    def finalize_normalization(self) -> None:
+        """Compute 95th-percentile normalization constants from calibration samples."""
+        if len(self._calib_vel) >= 10:
+            self._p95_vel = max(float(np.percentile(self._calib_vel, 95)), 0.01)
+        if len(self._calib_dis) >= 10:
+            self._p95_dis = max(float(np.percentile(self._calib_dis, 95)), 0.01)
+        self.is_normalized = True
+        print(f"[Reliability] p95 vel_var={self._p95_vel:.3f} deg²  "
+              f"p95 disagreement={self._p95_dis:.1f} deg  "
+              f"(n_samples={len(self._calib_vel)})")
+
+    # ── tracking phase ──────────────────────────────────────────────────
+    def update(self, dbg) -> float:
+        """Compute r ∈ [0, 1]. Returns 0.5 if sphere estimate unavailable."""
+        sphere = self._sphere_avg(dbg)
+        if sphere is None:
+            return 0.5
+        self._angle_history.append(sphere)
+        vel_var      = self._vel_variance()
+        disagreement = math.sqrt(
+            (dbg.world_yaw   - sphere[0]) ** 2 +
+            (dbg.world_pitch - sphere[1]) ** 2
+        )
+        vel_norm = min(1.0, vel_var      / self._p95_vel)
+        dis_norm = min(1.0, disagreement / self._p95_dis)
+        r = 1.0 - (self.w_vel * vel_norm + self.w_con * dis_norm)
+        return float(max(0.0, r))
+
+    # ── persistence ─────────────────────────────────────────────────────
+    def norm_params(self) -> dict:
+        return {
+            'p95_vel':      self._p95_vel,
+            'p95_dis':      self._p95_dis,
+            'w_vel':        self.w_vel,
+            'w_con':        self.w_con,
+            'is_normalized': self.is_normalized,
+        }
+
+    def load_norm_params(self, d: dict) -> None:
+        self._p95_vel      = d.get('p95_vel',      self._p95_vel)
+        self._p95_dis      = d.get('p95_dis',      self._p95_dis)
+        self.w_vel         = d.get('w_vel',         self.w_vel)
+        self.w_con         = d.get('w_con',         self.w_con)
+        self.is_normalized = d.get('is_normalized', False)
+
+
+# ──────────────────────────────────────────────────────────────────────
 # BBoxStabilizer
 # ──────────────────────────────────────────────────────────────────────
 class BBoxStabilizer:
@@ -608,7 +752,7 @@ class GazeEstimator:
     FEAT_IRIS      = slice(518, 522)
     FEAT_DIM       = 522
 
-    # Slim feature layout (10 dims) — ver5 replaces iris_dx/dy with sphere-model angles:
+    # Slim feature layout (12 dims) — ver5 replaces iris_dx/dy with sphere-model angles:
     #   [0,1]  l2cs_yaw/pitch          — CNN appearance estimate (camera-frame, strong signal)
     #   [2,3]  l_yaw_sphere/l_pitch_sphere
     #                                  — left eye rotation angles from 3-D sphere model,
@@ -619,6 +763,11 @@ class GazeEstimator:
     #   [6,7]  head_yaw/pitch (deg)    — face orientation conditioning
     #   [8]    head_size               — inter-eye distance proxy for viewing distance
     #   [9]    l_yaw_sphere + r_yaw_sphere — vergence (binocular horizontal disparity, sphere-space)
+    #   [10]   head_roll (deg)         — head tilt: without this a tilted head mixes x/y gaze
+    #                                    in feature space and the regression cannot compensate.
+    #   [11]   head_x [0,1]            — face horizontal position in frame; corrects for camera
+    #                                    parallax (same gaze angle maps to different screen px
+    #                                    depending on where the face sits in the camera view).
     #
     # Design rationale:
     #   ver4 used image-space iris_dx/dy. These have a sphere-foreshortening nonlinearity:
@@ -626,7 +775,7 @@ class GazeEstimator:
     #   Ridge+Poly2 must learn this curve from calibration data.
     #   ver5 removes the nonlinearity analytically so the regression only needs to learn a
     #   near-linear kappa-angle offset + scale, reducing calibration sample requirements.
-    SLIM_FEAT_DIM = 10
+    SLIM_FEAT_DIM = 12
     FULL_FEAT_DIM = 522
 
     def __init__(self, img_w, img_h, model_path="models/L2CSNet_gaze360.pkl",
@@ -691,7 +840,26 @@ class GazeEstimator:
         # Separate from L2CS EMA (α=0.4) because the two signals have different noise profiles.
         self._sphere_l_cache = np.zeros(2, dtype=np.float64)  # [yaw, pitch] left eye
         self._sphere_r_cache = np.zeros(2, dtype=np.float64)  # [yaw, pitch] right eye
-        self._sphere_cache_init = False   # False until first valid sphere output
+        # Separate init flags per eye: using a shared flag caused _sphere_r_cache to be
+        # initialised with the left-eye values (raw_l) on the first frame, corrupting the
+        # first right-eye EMA step with the wrong starting point.
+        self._sphere_l_init = False
+        self._sphere_r_init = False
+        # World gaze EMA state (display only — does not affect calibration features).
+        self._world_yaw_ema   = 0.0
+        self._world_pitch_ema = 0.0
+        self._world_ema_init  = False
+        # Head-pose rotation matrix EMA (SO(3) stabilization).
+        # Anchoring SVD axes to absolute image directions breaks at non-frontal
+        # angles: far-side landmark z noise can flip y_axis[1] around 0,
+        # causing the flip guard to trigger inconsistently → frame-to-frame
+        # R_head jumps → yaw/pitch jitter specifically at ~20° left yaw.
+        # This EMA + polar-decomposition re-projection absorbs that noise.
+        self._R_head_ema: np.ndarray | None = None
+
+    def reset_head_pose(self) -> None:
+        """Reset R_head EMA so the next detected face bootstraps cleanly."""
+        self._R_head_ema = None
 
     def _ear(self, lm):
         """6-point EAR (Soukupová & Čech 2016) — two vertical chords per eye.
@@ -769,9 +937,10 @@ class GazeEstimator:
             # Blend toward MP centre; the further the divergence, the more weight
             # given to the occlusion-robust deep-learned estimate.
             dist = math.hypot(cx - mp_center[0], cy - mp_center[1])
-            # TODO (next session, if vertical accuracy is still poor after re-calib):
-            # raise threshold from R_fit to 1.5 * R_fit to reduce false-positive blending.
-            if dist > R_fit:
+            # Raised threshold to 1.5 * R_fit to reduce false-positive blending.
+            # The stricter 1.0 * R_fit was triggering too early on valid partial-occlusion
+            # situations, pulling the Coope centre toward the (less precise) MediaPipe centre.
+            if dist > 1.5 * R_fit:
                 t = min(1.0, dist / (2.0 * R_fit + 1e-9))
                 cx = (1.0 - t) * cx + t * float(mp_center[0])
                 cy = (1.0 - t) * cy + t * float(mp_center[1])
@@ -854,16 +1023,10 @@ class GazeEstimator:
         R_eye = R_iris_2d * 1.98
 
         # ── Step 2: Eyeball centre (C_eye) ───────────────────────────────────
-        # 4-point mean of the eye-socket landmarks — all three components.
-        # More averaging reduces landmark noise; the regression absorbs any
-        # residual eyelid-coupling bias via the polynomial features.
-        #
-        # TODO (next session): after re-calibrating with this 4-point mean,
-        # test whether vertical (up/down) accuracy improved vs the previous session.
-        # - If YES → done; the corners-only y revert was the right call.
-        # - If NO  → the occlusion guard in _fit_iris_center may be over-triggering;
-        #   try raising its threshold from `dist > R_fit` to `dist > 1.5 * R_fit`
-        #   (search for "Occlusion guard" in _fit_iris_center, ~line 772).
+        # Mean of canthal corner socket landmarks — bony-orbit anchored, stable
+        # under vertical gaze rotation.  Eyelid-midpoint landmarks were previously
+        # included here but they follow the iris edge up/down, biasing dy toward
+        # zero and systematically underestimating vertical gaze angle.
         socket_3d = socket_pts_3d.mean(axis=0)          # shape (3,)
 
         # The optical rotation centre is ~0.65·R_eye BEHIND the corneal plane.
@@ -962,21 +1125,64 @@ class GazeEstimator:
         plane_pts = all_points[FACE_PLANE_IDX].astype(np.float64)
         centroid  = plane_pts.mean(axis=0)
         _, _, Vt  = np.linalg.svd(plane_pts - centroid, full_matrices=False)
-        # Vt rows: [max-variance (≈left-right), mid-variance (≈up-down), min-variance (≈normal)]
+        # Vt rows: decreasing variance; axis-to-direction assignment done below via EMA
         x_axis = Vt[0]; y_axis = Vt[1]; z_axis = Vt[2]
-        # Canonical orientation: x points right (+x image), z points toward camera (+z)
-        if x_axis[0] < 0: x_axis = -x_axis
-        if y_axis[1] < 0: y_axis = -y_axis   # y down in image space
-        z_axis = np.cross(x_axis, y_axis)     # recompute to ensure right-hand system
-        z_axis /= np.linalg.norm(z_axis) + 1e-9
-        # Guard: face normal must point toward camera (+z). At non-frontal angles SVD
-        # can produce a flipped z without triggering the x/y guards above, causing
-        # sudden large jumps in all R_head.T rotations. Flip z (and y to keep
-        # right-handed) when the normal faces away from camera.
-        if z_axis[2] < 0:
-            z_axis = -z_axis
-            y_axis = -y_axis
-        R_head = np.column_stack([x_axis, y_axis, z_axis]).astype(np.float64)
+
+        # ── Axis assignment: handles both sign flips and axis swaps ─────────
+        # At ~20° left yaw, far-side landmark z-noise makes SVD eigenvalues
+        # for Vt[1] (up-down) and Vt[2] (face normal) nearly equal, causing
+        # random swaps between frames.  A simple sign-flip check (dot < 0)
+        # cannot detect a 90° axis swap because the dot product is ~0, not
+        # negative — so the wrong axis passes through as y_axis.  The previous
+        # z-correction (z_axis = -z, y_axis = -y) also actively defeated the
+        # y-axis anchoring it just applied.
+        #
+        # Fix: for each EMA column, pick the SVD axis with maximum |dot product|
+        # (handles swaps) and correct its sign.  For the first frame, fall back
+        # to image-space anchoring and derive z = cross(x, y).
+        if self._R_head_ema is not None:
+            svd_axes = [Vt[0].copy(), Vt[1].copy(), Vt[2].copy()]
+            used = [False, False, False]
+            result = [None, None, None]
+            for col_i in range(3):
+                ref = self._R_head_ema[:, col_i]
+                best_j = max(
+                    (j for j in range(3) if not used[j]),
+                    key=lambda j: abs(float(np.dot(svd_axes[j], ref)))
+                )
+                used[best_j] = True
+                ax = svd_axes[best_j]
+                result[col_i] = ax if float(np.dot(ax, ref)) > 0.0 else -ax
+            x_axis, y_axis, z_axis = result
+        else:
+            # First frame: image-space anchoring; derive z deterministically
+            if x_axis[0] < 0: x_axis = -x_axis
+            if y_axis[1] < 0: y_axis = -y_axis
+            z_axis = np.cross(x_axis, y_axis)
+            z_axis /= np.linalg.norm(z_axis) + 1e-9
+            if z_axis[2] < 0:
+                z_axis = -z_axis
+                y_axis = -y_axis
+
+        R_head_raw = np.column_stack([x_axis, y_axis, z_axis]).astype(np.float64)
+
+        # ── R_head EMA + SO(3) projection ───────────────────────────────
+        # Blend current frame with the EMA estimate, then project the blended
+        # matrix back onto SO(3) via polar decomposition. This:
+        #   (a) absorbs residual per-frame SVD noise (MediaPipe z unreliable
+        #       for occluded far-side landmarks at non-frontal angles), and
+        #   (b) ensures R_head stays a valid rotation matrix after blending.
+        # det-correction: if SVD gives a reflection (det=-1), negate last
+        # singular value to get the nearest proper rotation.
+        _R_EMA = 0.4
+        if self._R_head_ema is None:
+            self._R_head_ema = R_head_raw.copy()
+        else:
+            blended = _R_EMA * R_head_raw + (1.0 - _R_EMA) * self._R_head_ema
+            U, _, Vt2 = np.linalg.svd(blended)
+            det = np.linalg.det(U @ Vt2)
+            self._R_head_ema = U @ np.diag([1.0, 1.0, float(det)]) @ Vt2
+        R_head = self._R_head_ema
 
         head_yaw_deg   = float(np.degrees(np.arctan2( R_head[0,2], R_head[2,2])))
         head_pitch_deg = float(np.degrees(np.arctan2(-R_head[1,2],
@@ -1010,17 +1216,34 @@ class GazeEstimator:
                     l2cs_pitch_local = self._l2cs_pitch_cache
 
         # World-compensated gaze
+        # L2CS/Gaze360 uses elevation convention: positive pitch = looking UP.
+        # Image/camera space uses y-down: positive y = downward.
+        # Negate the y component so world_pitch_deg < 0 when looking UP — consistent
+        # with head_pitch_deg (which uses the same y-down sign via -R_head[1,2]).
         yaw_r   = np.radians(l2cs_yaw_local)
         pitch_r = np.radians(l2cs_pitch_local)
         gaze_cam = np.array([
              np.cos(pitch_r) * np.sin(yaw_r),
-             np.sin(pitch_r),
+            -np.sin(pitch_r),                   # negate: L2CS positive=up → y-down space
              np.cos(pitch_r) * np.cos(yaw_r),
         ], dtype=np.float64)
         gaze_face_local = R_head.T @ gaze_cam
         world_yaw_deg   = float(np.degrees(np.arctan2(gaze_face_local[0], gaze_face_local[2])))
         world_pitch_deg = float(np.degrees(np.arctan2(gaze_face_local[1],
                                            np.sqrt(gaze_face_local[0]**2 + gaze_face_local[2]**2))))
+        # EMA smoothing on world gaze for display stability.
+        # R_head can jump at borderline SVD angles; smoothing prevents the debug
+        # arrows from flickering without affecting calibration features.
+        _WEMA = 0.5
+        if not self._world_ema_init:
+            self._world_yaw_ema   = world_yaw_deg
+            self._world_pitch_ema = world_pitch_deg
+            self._world_ema_init  = True
+        else:
+            self._world_yaw_ema   = _WEMA * world_yaw_deg   + (1 - _WEMA) * self._world_yaw_ema
+            self._world_pitch_ema = _WEMA * world_pitch_deg + (1 - _WEMA) * self._world_pitch_ema
+        world_yaw_deg   = self._world_yaw_ema
+        world_pitch_deg = self._world_pitch_ema
 
         # Iris ring features — 5 landmarks per eye in head-local normalized coordinates
         # Gives ellipse shape (center + orientation + axis ratio) = pure geometric gaze signal
@@ -1067,7 +1290,7 @@ class GazeEstimator:
                 ring_r_pts - iris_r_center[:2], axis=1))) + 1e-9
 
             # ── Eye-socket 3-D centroids for eyeball centre estimation ────────
-            socket_l_3d = all_points[L_SOCKET_IDX]   # 4×3
+            socket_l_3d = all_points[L_SOCKET_IDX]   # 2×3
             socket_r_3d = all_points[R_SOCKET_IDX]
 
             # ── Project socket landmarks onto the face plane ──────────────────
@@ -1125,10 +1348,9 @@ class GazeEstimator:
             if sphere_l is not None:
                 s_yaw_l, s_pitch_l, sdbg_l = sphere_l
                 raw_l = np.array([s_yaw_l, s_pitch_l], dtype=np.float64)
-                if not self._sphere_cache_init:
+                if not self._sphere_l_init:
                     self._sphere_l_cache[:] = raw_l
-                    self._sphere_r_cache[:] = raw_l   # safe init; overwritten below
-                    self._sphere_cache_init = True
+                    self._sphere_l_init = True
                 self._sphere_l_cache = _SPHERE_EMA * raw_l + (1 - _SPHERE_EMA) * self._sphere_l_cache
                 l_yaw, l_pitch = float(self._sphere_l_cache[0]), float(self._sphere_l_cache[1])
                 sdbg_l['yaw'] = l_yaw    # store EMA-smoothed value in debug dict
@@ -1143,9 +1365,9 @@ class GazeEstimator:
             if sphere_r is not None:
                 s_yaw_r, s_pitch_r, sdbg_r = sphere_r
                 raw_r = np.array([s_yaw_r, s_pitch_r], dtype=np.float64)
-                if not self._sphere_cache_init:
+                if not self._sphere_r_init:
                     self._sphere_r_cache[:] = raw_r
-                    self._sphere_cache_init = True
+                    self._sphere_r_init = True
                 self._sphere_r_cache = _SPHERE_EMA * raw_r + (1 - _SPHERE_EMA) * self._sphere_r_cache
                 r_yaw, r_pitch = float(self._sphere_r_cache[0]), float(self._sphere_r_cache[1])
                 sdbg_r['yaw'] = r_yaw
@@ -1168,6 +1390,8 @@ class GazeEstimator:
                 head_yaw_deg,   head_pitch_deg,      # [6,7]  head orientation
                 head_size,                           # [8]    viewing-distance proxy
                 vergence,                            # [9]    binocular disparity
+                head_roll_deg,                       # [10]   head roll (tilt compensation)
+                head_x,                              # [11]   face x position (parallax correction)
             ], dtype=np.float64)
         else:
             # full 522-dim path — _face_normalized_features only computed here
@@ -1376,28 +1600,30 @@ class GazeCalibrator:
             results.append((tgt[0], tgt[1], pred[0], pred[1], err))
         return results
 
-    def save(self, path: str) -> None:
-        """Persist the fitted model to disk."""
+    def save(self, path: str, reliability: 'ReliabilityEstimator | None' = None) -> None:
+        """Persist the fitted model (and optional reliability normalization) to disk."""
         import joblib
         joblib.dump({
             "model":           self.model,
             "out_corrector":   self._out_corrector,
             "best_model_name": self.best_model_name,
             "n_features":      self._n_features,
+            "reliability":     reliability.norm_params() if reliability is not None else None,
         }, path)
         print(f"[Calibration] Saved → {path}")
 
     @classmethod
     def load(cls, path: str) -> "GazeCalibrator":
-        """Load a previously saved calibrator."""
+        """Load a previously saved calibrator (and any reliability normalization)."""
         import joblib
         data = joblib.load(path)
         obj = cls()
-        obj.model           = data["model"]
-        obj._out_corrector  = data.get("out_corrector", None)
-        obj.best_model_name = data["best_model_name"]
-        obj._n_features     = data["n_features"]
-        obj.is_calibrated   = True
+        obj.model              = data["model"]
+        obj._out_corrector     = data.get("out_corrector", None)
+        obj.best_model_name    = data["best_model_name"]
+        obj._n_features        = data["n_features"]
+        obj._reliability_params = data.get("reliability", None)
+        obj.is_calibrated      = True
         print(f"[Calibration] Loaded ← {path}  "
               f"(model: {obj.best_model_name}, dim: {obj._n_features})")
         return obj
@@ -1542,7 +1768,8 @@ def pulse_and_capture_gated(estimator, cam, pts, W, H, phase,
                              pulse_secs=0.8, capture_secs=1.5,
                              top_bar_px=56, win_name="Calibration",
                              phase_idx=0, n_phases=5,
-                             min_frames_per_point=8):
+                             min_frames_per_point=8,
+                             reliability=None):
     yaw_lo, yaw_hi = phase_yaw_range(phase)
     pitch_lo, pitch_hi = phase_pitch_range(phase)
     feats, targs   = [], []
@@ -1608,6 +1835,8 @@ def pulse_and_capture_gated(estimator, cam, pts, W, H, phase,
 
                 if feat is not None and not is_blink and in_gate:
                     point_feats.append(feat)
+                    if reliability is not None and dbg is not None:
+                        reliability.add_calibration_sample(dbg)
 
                 label_y = y + 50 if y < H - 60 else y - 30
                 cv2.putText(canvas, f"{len(point_feats)}f",
@@ -1678,7 +1907,8 @@ def run_multi_pose_calibration(estimator, cam, calib, W, H, win_name,
                                 pulse_secs=0.8, capture_secs=1.5,
                                 top_bar_px=56,
                                 min_frames_per_point=8,
-                                edge_focus=False):
+                                edge_focus=False,
+                                reliability=None):
     TOP_BAR = top_bar_px
     pts = build_calibration_grid(W, H,
                                   rows=rows, cols=cols,
@@ -1723,6 +1953,7 @@ def run_multi_pose_calibration(estimator, cam, calib, W, H, win_name,
             phase_idx=phase_idx,
             n_phases=len(CALIB_PHASES),
             min_frames_per_point=min_frames_per_point,
+            reliability=reliability,
         )
         if result is None:
             return False
@@ -1743,6 +1974,9 @@ def run_multi_pose_calibration(estimator, cam, calib, W, H, win_name,
     if n_samples < 30:
         print("  ERROR: Too few samples. Recalibrate.")
         return False
+
+    if reliability is not None:
+        reliability.finalize_normalization()
 
     train_canvas = np.zeros((H, W, 3), np.uint8)
     cv2.putText(train_canvas, f"Training...  {n_samples} samples",
@@ -1799,9 +2033,10 @@ def draw_gaze_rays(frame, landmarks, world_yaw_deg, world_pitch_deg, ray_len=90)
     h, w = frame.shape[:2]
     yaw_r   = math.radians(world_yaw_deg)
     pitch_r = math.radians(world_pitch_deg)
-    # Project into image space: yaw → x, pitch → -y (screen y increases downward)
-    dx = int(math.sin(yaw_r)    * ray_len)
-    dy = int(-math.sin(pitch_r) * ray_len)
+    # world_pitch_deg < 0 when looking up (y-down convention, same as head_pitch).
+    # sin(negative) < 0 → dy < 0 → tip above iris → arrow points UP when looking up.
+    dx = int(math.sin(yaw_r)   * ray_len)
+    dy = int(math.sin(pitch_r) * ray_len)
     for iris_idx in (468, 473):
         lm = landmarks[iris_idx]
         # lm.x is in original-frame space; mirror for the flipped display
@@ -1890,11 +2125,11 @@ def draw_sphere_debug(frame, dbg):
 # ──────────────────────────────────────────────────────────────────────
 # Debug Overlay (tracking mode)
 # ──────────────────────────────────────────────────────────────────────
-def _draw_debug_overlay(frame, dbg, fx, fy, feat):
+def _draw_debug_overlay(frame, dbg, fx, fy, feat, r=0.5):
     h, w = frame.shape[:2]
     panel_w = 360
     overlay = frame.copy()
-    cv2.rectangle(overlay, (0, 0), (panel_w, 240), (10, 10, 10), -1)
+    cv2.rectangle(overlay, (0, 0), (panel_w, 268), (10, 10, 10), -1)
     cv2.addWeighted(overlay, 0.6, frame, 0.4, 0, frame)
 
     def put(text, row, color=(220,220,220)):
@@ -1913,6 +2148,8 @@ def _draw_debug_overlay(frame, dbg, fx, fy, feat):
         (80, 80, 255) if dbg.is_blinking else (180,180,180))
     feat_norm = float(np.linalg.norm(feat[:513])) if len(feat) >= 513 else 0.0
     put(f"FEAT  dim={len(feat)}  |face_norm|={feat_norm:.2f}", 5, (160,160,160))
+    r_col = (0, int(255 * r), int(255 * (1.0 - r)))   # green=high, red=low
+    put(f"RELY  r   ={r:5.3f}  [vel+cross-model]", 6, r_col)
 
     cx, cy = w - 100, 100
     _draw_gaze_arrow(frame, cx, cy, dbg.head_yaw, dbg.head_pitch,
@@ -2037,6 +2274,10 @@ def main():
                     help='Overlay gaze direction arrows from iris centers in the preview window')
     ap.add_argument('--sphere-debug', action='store_true',
                     help='Overlay sphere-model geometry (socket dots, eyeball circle, gaze ray) for debugging')
+    ap.add_argument('--rel-w-vel',   type=float, default=0.5,
+                    help='Reliability: weight of velocity-variance component (default 0.5)')
+    ap.add_argument('--rel-w-con',   type=float, default=0.5,
+                    help='Reliability: weight of cross-model consistency component (default 0.5)')
     args = ap.parse_args()
 
     from pythonosc.udp_client import SimpleUDPClient
@@ -2052,9 +2293,11 @@ def main():
                          mp_scale=args.mp_scale)
     calib    = GazeCalibrator(outlier_mad_k=args.outlier_k,
                                eval_models=args.eval_models)
-    smoother = AdaptiveEMAFilter(alpha_slow=args.ema_slow,
-                                  alpha_fast=args.ema_fast,
-                                  vel_threshold_px=args.ema_vel)
+    smoother    = AdaptiveEMAFilter(alpha_slow=args.ema_slow,
+                                    alpha_fast=args.ema_fast,
+                                    vel_threshold_px=args.ema_vel)
+    reliability = ReliabilityEstimator(w_velocity=args.rel_w_vel,
+                                       w_consistency=args.rel_w_con)
 
     if args.yaw_sign_flip:
         for ph in CALIB_PHASES:
@@ -2068,6 +2311,12 @@ def main():
     # Fix 8: load calibration from file if --load-calib given
     if args.load_calib:
         calib = GazeCalibrator.load(args.load_calib)
+        rel_params = getattr(calib, '_reliability_params', None)
+        if rel_params:
+            reliability.load_norm_params(rel_params)
+            print(f"[Reliability] Normalization loaded from {args.load_calib}")
+        else:
+            print("[Reliability] No normalization in calibration file — using defaults.")
         mode = "TRACKING"
 
     cv2.namedWindow(WIN, cv2.WINDOW_NORMAL)
@@ -2091,6 +2340,7 @@ def main():
                 capture_secs=args.capture_secs,
                 min_frames_per_point=args.min_frames,
                 edge_focus=args.edge_focus,
+                reliability=reliability,
             )
 
             if not calib_ok or not calib.is_calibrated:
@@ -2104,7 +2354,7 @@ def main():
 
             # Fix 8: save calibration to file if --save-calib given
             if args.save_calib:
-                calib.save(args.save_calib)
+                calib.save(args.save_calib, reliability=reliability)
 
             # 精度表示
             if args.show_accuracy:
@@ -2120,6 +2370,7 @@ def main():
         tracking_face    = False
         face_lost_frames = 0
         FACE_LOST_GRACE  = 8   # ~250 ms at 30 fps before declaring /gaze/lost
+        r                = 0.5  # reliability score; updated each frame
         # MAX_JUMP_PX: clamp per-frame position movement to this many screen pixels.
         # Prevents the displayed cursor from teleporting on prediction spikes while
         # still allowing the smoother's internal state to converge quickly.
@@ -2166,19 +2417,22 @@ def main():
                         sy = last_y + (sy - last_y) * scale
                     last_x = float(np.clip(sx, 0, W))
                     last_y = float(np.clip(sy, 0, H))
+                if dbg is not None:
+                    r = reliability.update(dbg)
             elif feat is None:
                 # Face not detected — grace period before declaring lost
                 face_lost_frames += 1
                 if face_lost_frames == FACE_LOST_GRACE and tracking_face:
                     osc.send_message("/gaze/lost", 1.0)
                     tracking_face = False
+                    est.reset_head_pose()   # prevent stale R_head EMA on reacquisition
                 # Smoother NOT reset: freeze last position, recover smoothly
             # else: is_blink — freeze position, no state change, no /gaze/lost
 
             fx, fy = last_x / W, last_y / H
             _now = time.monotonic()
             if _now - _last_osc_t >= _osc_interval:
-                osc.send_message("/gaze", [fx, fy])
+                osc.send_message("/gaze", [fx, fy, float(r)])
                 _last_osc_t = _now
 
             if args.preview:
@@ -2214,7 +2468,8 @@ def main():
                 if args.debug and dbg is not None:
                     _draw_debug_overlay(display, dbg, fx, fy,
                                         feat if feat is not None
-                                        else np.zeros(est.feat_dim))
+                                        else np.zeros(est.feat_dim),
+                                        r=r)
 
                 cv2.imshow("Preview", display)
                 if cv2.waitKey(1) & 0xFF == 27: break
