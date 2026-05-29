@@ -139,6 +139,8 @@ def _tracking_loop(est, cam, calib, smoother, reliability, osc, args, W, H):
     _osc_iv = (1.0 / args.osc_hz) if args.osc_hz > 0 else 0.0
     _last_osc = 0.0
     tracking_face = False; face_lost = 0; GRACE = 8; r = 0.5
+    BLINK_HOLD_MS = getattr(config, 'BLINK_HOLD_MS', 150) / 1000.0  # seconds
+    blink_held_until = 0.0
 
     if args.preview:
         cv2.namedWindow("Preview", cv2.WINDOW_NORMAL)
@@ -152,7 +154,12 @@ def _tracking_loop(est, cam, calib, smoother, reliability, osc, args, W, H):
         feat, blink, dbg = est.process(frame)
         display = cv2.flip(frame, 1)
 
-        if feat is not None and not blink:
+        now_t = time.monotonic()
+        if blink:
+            blink_held_until = now_t + BLINK_HOLD_MS
+        in_blink_hold = (now_t < blink_held_until)
+
+        if feat is not None and not in_blink_hold:
             face_lost = 0; tracking_face = True
             pred = calib.predict(feat)
             if pred is not None:

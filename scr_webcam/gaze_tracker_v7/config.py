@@ -69,3 +69,39 @@ STARBURST_RAYS = 36
 STARBURST_BLUR_KERNEL = 3
 # If True, Starburst will ignore vertical rays (±30 deg from vertical) to avoid eyelashes.
 STARBURST_IGNORE_VERTICAL_RAYS = True
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Eyelid Droop Detection (Downward Gaze Correction)
+# ──────────────────────────────────────────────────────────────────────
+# When the iris centre is in the top DROOP_THRESHOLD fraction of the eye opening
+# (i.e., the iris has risen toward the upper eyelid, or the eyelid has drooped),
+# Starburst rays toward the upper eyelid are progressively masked.
+# This prevents upper-eyelid shadow from dragging the iris centre upward.
+# NOTE: This is used purely as an image-processing trigger. The gaze angle itself
+# is still computed entirely by the 3D Sphere Model — NOT from any eyelid distance ratio.
+EYELID_DROOP_THRESHOLD = 0.30   # asymmetry_ratio < this triggers masking
+EYELID_DROOP_MAX_BLOCK = 1.0    # max fraction of the 90° arc blocked (1.0 = full 90°)
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Blink Hold
+# ──────────────────────────────────────────────────────────────────────
+# After a blink is detected, freeze the gaze position for this many milliseconds.
+# This prevents the brief downward iris motion during a blink from being
+# misinterpreted as intentional downward gaze.
+BLINK_HOLD_MS = 150
+
+
+# ──────────────────────────────────────────────────────────────────────
+# ATWGF: Adaptive Trust-Weighted Gaze Fusion Parameters
+# ──────────────────────────────────────────────────────────────────────
+# EAR (Eye Aspect Ratio) reference values for computing eye_trust_v.
+# EAR is the ratio of vertical eye opening to horizontal width.
+# These values are computed over the normalised landmark coordinates.
+EAR_BLINK_REFERENCE = 0.15   # EAR ≤ this → trust = 0 (eyes closed / blinking)
+EAR_OPEN_REFERENCE  = 0.28   # EAR ≥ this → trust = 1 (eyes fully open)
+
+# Horizontal trust has a floor (eyelid droop does not affect horizontal gaze,
+# so horizontal remains more reliable than vertical when eyes are half-open).
+EYE_TRUST_H_FLOOR = 0.30

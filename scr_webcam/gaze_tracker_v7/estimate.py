@@ -91,7 +91,12 @@ def _starburst_iris_radius(gray_roi: np.ndarray,
                             cx: float, cy: float,
                             r_min: int, r_max: int,
                             n_rays: int = 36,
-                            grad_blur: int = 3) -> tuple[float, list[tuple[int, int]]]:
+                            grad_blur: int = 3,
+                            block_top_frac: float = 0.0) -> tuple[float, list[tuple[int, int]]]:
+    """block_top_frac: if > 0, rays within ±(block_top_frac*90°) of straight-up
+    (angle ≈ 270° / −90° in image coords, where Y-down) are skipped.
+    Use this when the upper eyelid droops and would corrupt the iris-center estimate.
+    """
     """Estimate iris radius using radial luminance-gradient rays.
 
     Called by ``detect_iris_center_morpho()`` after the iris seed point
@@ -117,10 +122,21 @@ def _starburst_iris_radius(gray_roi: np.ndarray,
     boundary_r = []
     boundary_pts = []
 
+    # Pre-compute blocked arc: in image coords (Y-down), "straight up" is angle=270°
+    # block_top_frac=1.0 → block all 90° above; 0.5 → block 45° arc either side of up
+    block_half_deg = block_top_frac * 90.0
+
     for angle in angles:
         if config.STARBURST_IGNORE_VERTICAL_RAYS:
             deg = math.degrees(angle) % 360
             if (60 < deg < 120) or (240 < deg < 300):
+                continue
+        # Dynamic upper-eyelid masking: block rays pointing upward in image space
+        if block_top_frac > 0.0:
+            deg = math.degrees(angle) % 360
+            # "Up" in image coords is 270° (sin is negative Y)
+            diff = min(abs(deg - 270.0), 360.0 - abs(deg - 270.0))
+            if diff < block_half_deg:
                 continue
 
         cos_a = math.cos(angle); sin_a = math.sin(angle)
@@ -221,13 +237,45 @@ def detect_iris_center_morpho(gray: np.ndarray,
     else:
         seed_x, seed_y = mp_cx_roi, mp_cy_roi
 
+    # ── Step 2b: Eyelid Asymmetry — detect downward gaze (Eyelid Droop) ─
+    # Measure how close the upper eyelid is to the iris seed (in ROI coords).
+    # top_px[1] is in image space; y1 is the ROI top offset.
+    upper_dist_px = max(0.0, seed_y - 0.0)          # distance from seed to ROI top edge
+    lower_dist_px = max(0.0, float(rh) - 1.0 - seed_y)  # distance from seed to ROI bottom edge
+    eye_h_px = float(rh)
+
+    # Normalised upper margin: 0.5 = centred, < 0.3 means iris has sunk toward upper eyelid
+    # (In image coords, upper_dist_px shrinks when the iris moves upward, but when the *eyelid*
+    # droops *downward* onto the iris, the ROI top edge (y1) is pushed down to track the eyelid,
+    # so the true indicator is the *eyelid-to-seed* gap in full image space.)
+    # Use landmark-space distances for a more reliable measure:
+    top_to_seed_img  = max(0.0, seed_y + y1 - float(top_px[1]))   # how far seed is below the upper lid lm
+    bot_to_seed_img  = max(0.0, float(bot_px[1]) - (seed_y + y1)) # how far seed is above the lower lid lm
+    eye_h_img = max(1.0, float(bot_px[1]) - float(top_px[1]))
+
+    # asymmetry_ratio: 0 = iris at top of eye opening, 1 = iris at bottom
+    asymmetry_ratio = top_to_seed_img / eye_h_img  # ∈ [0, 1], ~0.5 when centred
+
+    # Eyelid droop threshold: if upper eyelid covers more than ~35% of the iris zone from top,
+    # the upper rays will be contaminated → start masking them progressively.
+    # This uses the ratio purely as an image-processing trigger — NOT as a gaze-angle estimator.
+    DROOP_THRESHOLD = getattr(config, 'EYELID_DROOP_THRESHOLD', 0.30)   # iris is in upper 30% of eye opening
+    DROOP_MAX_BLOCK = getattr(config, 'EYELID_DROOP_MAX_BLOCK', 1.0)    # max fraction of 90° blocked
+    if asymmetry_ratio < DROOP_THRESHOLD:
+        droop_amount = (DROOP_THRESHOLD - asymmetry_ratio) / DROOP_THRESHOLD
+        block_top_frac = float(np.clip(droop_amount * DROOP_MAX_BLOCK, 0.0, 1.0))
+    else:
+        block_top_frac = 0.0
+
     # ── Step 3: Refine iris boundary radius via Starburst ──────────
     # 重心（シード点）が極めて安定したため、暴れる原因だった円フィッティングを撤廃し、
     # 外れ値に強い「中央値（Median）」による半径計算に戻します。
     starburst_rmax = max(starburst_rmin + 4, int(eye_w_px * 0.28))
     r_min_px = max(starburst_rmin, 2)
     r_max_px = min(starburst_rmax, min(rw, rh)//2)
-    iris_r_px, boundary_pts = _starburst_iris_radius(roi, seed_x, seed_y, r_min_px, r_max_px)
+    iris_r_px, boundary_pts = _starburst_iris_radius(
+        roi, seed_x, seed_y, r_min_px, r_max_px,
+        block_top_frac=block_top_frac)
 
     # 最終的な中心座標は、非常に安定した「重み付き重心」をそのまま採用
     refined_cx = seed_x
@@ -253,7 +301,9 @@ def detect_iris_center_morpho(gray: np.ndarray,
         "refined_center": (refined_cx, refined_cy),
         "iris_r_px": iris_r_px,
         "boundary_pts": boundary_pts,
-        "roi_box": (x1, y1, x2, y2)
+        "roi_box": (x1, y1, x2, y2),
+        "asymmetry_ratio": asymmetry_ratio,
+        "block_top_frac": block_top_frac,
     }
 
     return iris_cx_img, iris_cy_img, max(iris_r_px, 1.0), dbg
@@ -286,7 +336,7 @@ def iris_sphere_gaze(iris_cx: float, iris_cy: float,
 
     # Eyeball centre: mean of socket landmarks − face normal × depth
     socket_3d   = socket_pts_3d.mean(axis=0)
-    face_outward = R_head[:, 2]   # outward face normal (toward camera)
+    face_outward = -R_head[:, 2]   # R_head Z points IN, so outward is -Z
     C_eye = socket_3d - face_outward * (R_eye * config.C_EYE_DEPTH_RATIO)
 
     dx = iris_cx - C_eye[0]
@@ -304,15 +354,18 @@ def iris_sphere_gaze(iris_cx: float, iris_cy: float,
         else:
             return None
 
-    # Derive z from spherical constraint (iris faces camera = max z)
-    dz = +math.sqrt(R_eye*R_eye - r_lat_sq)
+    # Derive z from spherical constraint.
+    # The iris is on the front of the eye, so it is CLOSER to the camera than C_eye.
+    # In OpenCV, +Z is depth (away from camera). So the vector from center to iris points OUT (-Z).
+    dz = -math.sqrt(R_eye*R_eye - r_lat_sq)
 
     # Camera coordinates → head-local coordinates
     gaze_cam   = np.array([dx, dy, dz], dtype=np.float64)
     gaze_cam  /= np.linalg.norm(gaze_cam)
     gaze_local = R_head.T @ gaze_cam
 
-    yaw_deg   = math.degrees(math.atan2(gaze_local[0], gaze_local[2]))
+    # Local angles (assuming head Z points IN, gaze_local Z should point OUT i.e. negative)
+    yaw_deg   = math.degrees(math.atan2(gaze_local[0], -gaze_local[2]))
     pitch_deg = math.degrees(math.atan2(
         gaze_local[1], math.sqrt(gaze_local[0]**2 + gaze_local[2]**2)))
 
@@ -377,6 +430,8 @@ class GazeDebugInfo:
         'iris_cx_r', 'iris_cy_r', 'iris_r_r',
         'ear', 'is_blinking',
         'landmarks', 'R_head',
+        'eye_trust_v', 'eye_trust_h',
+        'fused_yaw', 'fused_pitch',
     ]
     def __init__(self, **kw):
         for k,v in kw.items(): setattr(self,k,v)
@@ -394,7 +449,7 @@ class GazeEstimatorV7:
     Instantiated once in ``main()`` and passed to both the calibration
     session and the tracking loop.
     """
-    FEAT_DIM = 17
+    FEAT_DIM = 10
 
     def __init__(self, img_w: int, img_h: int,
                  blink_ratio: float = 0.75,
@@ -466,12 +521,12 @@ class GazeEstimatorV7:
         tvec = np.array([Ox, Oy, Oz], dtype=np.float64)
 
         # 2. Stable Rotation Matrix
-        # Z-axis is the normal to the face plane (least variance)
+        # Z-axis is the normal to the face plane (pointing IN/away from camera)
         plane = pts[FACE_PLANE_IDX].astype(np.float64)
         centroid = plane.mean(axis=0)
         _, _, Vt = np.linalg.svd(plane - centroid, full_matrices=False)
         z_ax = Vt[2].copy()
-        if z_ax[2] > 0: z_ax = -z_ax  # Ensure it points out of the screen (negative Z in MediaPipe)
+        if z_ax[2] < 0: z_ax = -z_ax  # Ensure it points IN (positive Z in MediaPipe)
 
         # X-axis is from left eye to right eye, orthogonalized to Z
         x_ax = pts[263] - pts[33]
@@ -654,34 +709,64 @@ class GazeEstimatorV7:
                                        float(r_top1[1]), float(r_top2[1]),
                                        float(r_bot1[1]), float(r_bot2[1]))
 
-        # ── 17-D Geometric ML-Hybrid Feature Vector ────────────────
-        Ox, Oy, Oz = float(tvec[0]), float(tvec[1]), max(1.0, float(tvec[2]))
-        
-        Dx_l, Dy_l, Dz_l = float(gaze_cam_l[0]), float(gaze_cam_l[1]), max(1e-5, float(gaze_cam_l[2]))
-        proj_x_l = Dx_l / Dz_l
-        proj_y_l = Dy_l / Dz_l
-        
-        Dx_r, Dy_r, Dz_r = float(gaze_cam_r[0]), float(gaze_cam_r[1]), max(1e-5, float(gaze_cam_r[2]))
-        proj_x_r = Dx_r / Dz_r
-        proj_y_r = Dy_r / Dz_r
+        # ── ATWGF: Adaptive Trust-Weighted Gaze Fusion ────────────
+        # Step 1: Absolute gaze angles in camera space (degrees) — unified units
+        # gaze_cam is a camera-space unit vector that already encodes both
+        # head rotation (via R_head) and eye rotation (iris sphere model).
+        # Converting to degrees gives us the SAME unit as head_yaw/head_pitch.
+        def cam_to_angles(gc):
+            gc = gc / (np.linalg.norm(gc) + 1e-9)
+            yaw   = math.degrees(math.atan2( gc[0], -gc[2]))
+            pitch = math.degrees(math.atan2(-gc[1],  math.sqrt(gc[0]**2 + gc[2]**2)))
+            return yaw, pitch
 
-        # Pre-combine Head Translation and Gaze Projection at an assumed screen distance (600mm)
-        # This forces the ML model to learn a single unified scaling weight for BOTH head movement 
-        # and eye rotation, guaranteeing perfect head tracking even if the user kept their head 
-        # completely still during calibration (which normally results in zero variance for Ox/Oy).
-        Z_screen = 600.0
-        
+        gaze_yaw_l,   gaze_pitch_l   = cam_to_angles(gaze_cam_l)
+        gaze_yaw_r,   gaze_pitch_r   = cam_to_angles(gaze_cam_r)
+        gaze_yaw_abs  = (gaze_yaw_l   + gaze_yaw_r)   / 2.0   # deg
+        gaze_pitch_abs= (gaze_pitch_l + gaze_pitch_r) / 2.0   # deg
+
+        # Step 2: Eye-only relative rotation (head contribution subtracted)
+        # Units: degrees — mathematically consistent subtraction
+        eye_yaw_rel   = gaze_yaw_abs   - head_yaw    # deg  eye contribution to H
+        eye_pitch_rel = gaze_pitch_abs - head_pitch  # deg  eye contribution to V
+
+        # Step 3: Dynamic trust scores
+        # Vertical trust: both EAR (blink detection) and eyelid droop penalty
+        EAR_BLINK = getattr(config, 'EAR_BLINK_REFERENCE', 0.15)
+        EAR_OPEN  = getattr(config, 'EAR_OPEN_REFERENCE',  0.28)
+        ear_trust = float(np.clip((ear - EAR_BLINK) / max(EAR_OPEN - EAR_BLINK, 1e-6), 0.0, 1.0))
+        block_avg = (dbg_l.get('block_top_frac', 0.0) + dbg_r.get('block_top_frac', 0.0)) / 2.0
+        eye_trust_v = float(ear_trust * (1.0 - block_avg))
+        # Horizontal trust: eyelid droop doesn't affect H, so give a floor
+        H_FLOOR = getattr(config, 'EYE_TRUST_H_FLOOR', 0.3)
+        eye_trust_h = float(np.clip(ear_trust + H_FLOOR, 0.0, 1.0))
+
+        # Step 4: Trust-weighted fusion in degree space
+        # Mathematical guarantee: trust=1 → gaze_abs; trust=0 → head_only
+        fused_yaw   = head_yaw   + eye_trust_h * eye_yaw_rel   # deg
+        fused_pitch = head_pitch + eye_trust_v * eye_pitch_rel  # deg
+
+        # Step 5: Corrected vergence — proper binocular convergence angle
+        # yaw_l - yaw_r > 0 for near targets, ≈ 0 for far/screen targets
+        # This is the physiologically correct definition (version = sum, vergence = diff)
+        vergence_proper = yaw_l - yaw_r   # deg  (head-local per-eye yaw from sphere model)
+
+        # Step 6: head_size = inter-ocular distance in pixels (camera-distance proxy)
+        # As user moves closer, IOD in pixels increases proportionally → scale signal
+        head_size = float(np.linalg.norm(all_pts[L_EYE_OUTER, :2] - all_pts[R_EYE_OUTER, :2]))
+
+        # ── 10-D ATWGF Feature Vector ───────────────────────────────
         features = np.array([
-            Ox + (Z_screen - Oz) * proj_x_l,  # [0] Left Raycast X @ 600mm
-            Oy + (Z_screen - Oz) * proj_y_l,  # [1] Left Raycast Y @ 600mm
-            Ox + (Z_screen - Oz) * proj_x_r,  # [2] Right Raycast X @ 600mm
-            Oy + (Z_screen - Oz) * proj_y_r,  # [3] Right Raycast Y @ 600mm
-            Ox, Oy, Oz,                       # [4,5,6] Raw Head Translation
-            proj_x_l, proj_y_l,               # [7,8] Left Ray Tangent
-            proj_x_r, proj_y_r,               # [9,10] Right Ray Tangent
-            yaw_l, pitch_l,                   # [11,12] Left Local Angles
-            yaw_r, pitch_r,                   # [13,14] Right Local Angles
-            head_yaw, head_pitch              # [15,16] Head Orientation
+            fused_yaw,          # [0] deg  trust-weighted absolute horizontal gaze
+            fused_pitch,        # [1] deg  trust-weighted absolute vertical gaze
+            head_yaw,           # [2] deg  head horizontal (ML fallback when trust<1)
+            head_pitch,         # [3] deg  head vertical   (ML fallback when trust<1)
+            eye_yaw_rel,        # [4] deg  eye horizontal relative to head
+            eye_pitch_rel,      # [5] deg  eye vertical relative to head
+            eye_trust_v,        # [6] [0,1] vertical confidence score
+            eye_trust_h,        # [7] [0,1] horizontal confidence score
+            vergence_proper,    # [8] deg  binocular convergence (distance proxy)
+            head_size,          # [9] px   IOD (camera-distance scale proxy)
         ], dtype=np.float64)
 
         dbg = GazeDebugInfo(
@@ -691,11 +776,13 @@ class GazeEstimatorV7:
             sphere_dbg_l=sdbg_l, sphere_dbg_r=sdbg_r,
             iris_dbg_l=dbg_l, iris_dbg_r=dbg_r,
             vear_v_l=vear_v_l, vear_v_r=vear_v_r,
-            vergence=vergence,
+            vergence=vergence_proper,
             iris_cx_l=l_cx, iris_cy_l=l_cy, iris_r_l=l_r,
             iris_cx_r=r_cx, iris_cy_r=r_cy, iris_r_r=r_r,
             ear=ear, is_blinking=is_blinking,
             landmarks=lm, R_head=R_head,
+            eye_trust_v=eye_trust_v, eye_trust_h=eye_trust_h,
+            fused_yaw=fused_yaw, fused_pitch=fused_pitch,
         )
         return features, is_blinking, dbg
 

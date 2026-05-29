@@ -86,9 +86,17 @@ class GazeCalibrator:
     def __init__(self, outlier_mad_k=None, eval_models=False):
         self._outlier_k = outlier_mad_k if outlier_mad_k is not None else config.OUTLIER_MAD_K
         self.eval_models=eval_models
-        self.model=None; self._out_corrector=None
-        self.best_model_name=""; self.is_calibrated=False
+        self.model_x=None; self.model_y=None  # separate X and Y models
+        self._out_corrector_x=None; self._out_corrector_y=None
+        self.best_model_name_x=""; self.best_model_name_y=""
+        self.is_calibrated=False
         self._n_features=None; self.calib_features=None; self.calib_targets=None
+
+    # Feature slices for X (horizontal) and Y (vertical) models
+    # X: fused_yaw[0], head_yaw[2], eye_yaw_rel[4], trust_h[7], vergence[8], head_size[9]
+    # Y: fused_pitch[1], head_pitch[3], eye_pitch_rel[5], trust_v[6], vergence[8], head_size[9]
+    _X_FEAT = [0, 2, 4, 7, 8, 9]
+    _Y_FEAT = [1, 3, 5, 6, 8, 9]
 
     def _reject_outliers(self, X, y, phases=None):
         X_out,y_out,dropped=[],[],0; k=self._outlier_k
@@ -109,83 +117,123 @@ class GazeCalibrator:
         return np.vstack(X_out),np.vstack(y_out),dropped
 
     def fit(self, features, targets_px, phases=None):
-        from sklearn.preprocessing import StandardScaler,PolynomialFeatures
+        from sklearn.preprocessing import StandardScaler, PolynomialFeatures
         from sklearn.pipeline import make_pipeline
-        from sklearn.linear_model import LinearRegression, Ridge, RidgeCV
-        X=np.array(features,np.float64); y=np.array(targets_px,np.float64)
-        pa=np.array(phases,np.int32) if phases is not None else None
-        self._n_features=X.shape[1]
-        Xc,yc,dropped=self._reject_outliers(X,y,pa)
+        from sklearn.linear_model import LinearRegression, RidgeCV
+        X=np.array(features, np.float64); y=np.array(targets_px, np.float64)
+        pa=np.array(phases, np.int32) if phases is not None else None
+        self._n_features = X.shape[1]
+        Xc, yc, dropped = self._reject_outliers(X, y, pa)
         print(f"\n[Calib] Outlier: {dropped} dropped ({len(Xc)}/{len(X)} kept)")
-        if len(Xc)<50: print("  WARNING: few samples — using all"); Xc,yc=X,y
-        if self.eval_models:
-            from sklearn.model_selection import train_test_split
-            from sklearn.neural_network import MLPRegressor
-            Xtr,Xte,ytr,yte=train_test_split(Xc,yc,test_size=0.2,random_state=42)
-            cands={
-                "Ridge":make_pipeline(StandardScaler(),Ridge(alpha=1.0)),
-                "Ridge+Poly2":make_pipeline(StandardScaler(),PolynomialFeatures(2,include_bias=False),Ridge(alpha=1.0)),
-                "Ridge+Poly2(10)":make_pipeline(StandardScaler(),PolynomialFeatures(2,include_bias=False),Ridge(alpha=10.0)),
-                "MLP":make_pipeline(StandardScaler(),MLPRegressor((128,64),max_iter=2000,early_stopping=True,random_state=42)),
-            }
-            print(f"=== Model Eval (train={len(Xtr)} test={len(Xte)}) ===")
-            best_name,best_err,best_pipe="",1e9,None
-            for name,pipe in cands.items():
-                t0=time.time(); pipe.fit(Xtr,ytr)
-                err=float(np.mean(np.linalg.norm(pipe.predict(Xte)-yte,axis=1)))
-                print(f"  {name:<18}: {err:5.1f}px ({time.time()-t0:.2f}s)")
-                if err<best_err: best_err=err;best_name=name;best_pipe=pipe
-            print(f"  Winner: {best_name} — retraining on all clean data…")
-            best_pipe.fit(Xc,yc); self.model=best_pipe; self.best_model_name=best_name
-        else:
-            pipe=make_pipeline(StandardScaler(),PolynomialFeatures(2,include_bias=False),RidgeCV(alphas=config.CALIB_RIDGE_ALPHAS))
-            pipe.fit(Xc,yc); self.model=pipe
-            best_alpha = pipe.named_steps['ridgecv'].alpha_
-            self.best_model_name=f"RidgeCV+Poly2(α={best_alpha})"
-            print(f"\n[Calib] {self.best_model_name} dim={self._n_features} n={len(Xc)}")
-        pred_all=self.model.predict(Xc)
-        rmse=np.sqrt(np.mean((pred_all-yc)**2,axis=0))
+        if len(Xc) < 50:
+            print("  WARNING: few samples — using all"); Xc, yc = X, y
+
+        def _fit_axis(Xi, yi_col, feat_idx, axis_name):
+            """Train a PolynomialFeatures(2) + RidgeCV pipeline for one screen axis."""
+            Xs = Xi[:, feat_idx]
+            ys = yi_col
+            if self.eval_models:
+                from sklearn.model_selection import train_test_split
+                from sklearn.neural_network import MLPRegressor
+                from sklearn.linear_model import Ridge
+                Xtr, Xte, ytr, yte = train_test_split(Xs, ys, test_size=0.2, random_state=42)
+                cands = {
+                    "Ridge":          make_pipeline(StandardScaler(), Ridge(alpha=1.0)),
+                    "Ridge+Poly2":    make_pipeline(StandardScaler(), PolynomialFeatures(2, include_bias=False), Ridge(alpha=1.0)),
+                    "Ridge+Poly2(10)":make_pipeline(StandardScaler(), PolynomialFeatures(2, include_bias=False), Ridge(alpha=10.0)),
+                    "MLP":            make_pipeline(StandardScaler(), MLPRegressor((128,64), max_iter=2000, early_stopping=True, random_state=42)),
+                }
+                print(f"  [{axis_name}] Model eval (train={len(Xtr)} test={len(Xte)}):")
+                best_name, best_err, best_pipe = "", 1e9, None
+                for name, pipe in cands.items():
+                    t0 = time.time(); pipe.fit(Xtr, ytr)
+                    err = float(np.mean(np.abs(pipe.predict(Xte) - yte)))
+                    print(f"    {name:<20}: {err:5.1f}px ({time.time()-t0:.2f}s)")
+                    if err < best_err: best_err=err; best_name=name; best_pipe=pipe
+                print(f"  [{axis_name}] Winner: {best_name} — retraining on all clean data…")
+                best_pipe.fit(Xs, ys)
+                return best_pipe, best_name
+            else:
+                pipe = make_pipeline(
+                    StandardScaler(),
+                    PolynomialFeatures(2, include_bias=False),
+                    RidgeCV(alphas=config.CALIB_RIDGE_ALPHAS)
+                )
+                pipe.fit(Xs, ys)
+                alpha = pipe.named_steps['ridgecv'].alpha_
+                name = f"RidgeCV+Poly2(α={alpha})"
+                print(f"  [{axis_name}] {name}  n_feat={len(feat_idx)}→{Xs.shape[1]} poly  n={len(Xs)}")
+                return pipe, name
+
+        self.model_x, self.best_model_name_x = _fit_axis(Xc, yc[:,0], self._X_FEAT, "X")
+        self.model_y, self.best_model_name_y = _fit_axis(Xc, yc[:,1], self._Y_FEAT, "Y")
+
+        # Evaluate train RMSE
+        pred_x = self.model_x.predict(Xc[:, self._X_FEAT])
+        pred_y = self.model_y.predict(Xc[:, self._Y_FEAT])
+        pred_all = np.column_stack([pred_x, pred_y])
+        rmse = np.sqrt(np.mean((pred_all - yc)**2, axis=0))
         print(f"  Train RMSE x={rmse[0]:.1f}px y={rmse[1]:.1f}px diag={np.hypot(*rmse):.1f}px")
-        ut=np.unique(yc,axis=0); ap,at=[],[]
+
+        # Per-target output corrector (linear bias correction, per axis)
+        ut = np.unique(yc, axis=0)
+        ap, at = [], []
         for t in ut:
-            m=np.all(yc==t,axis=1)
-            ap.append(self.model.predict(Xc[m]).mean(axis=0)); at.append(t)
-        self._out_corrector=LinearRegression().fit(np.array(ap),np.array(at))
-        corrected=self._out_corrector.predict(pred_all)
-        rmse_c=np.sqrt(np.mean((corrected-yc)**2,axis=0))
+            m = np.all(yc == t, axis=1)
+            px = float(self.model_x.predict(Xc[m][:, self._X_FEAT]).mean())
+            py = float(self.model_y.predict(Xc[m][:, self._Y_FEAT]).mean())
+            ap.append([px, py]); at.append(t)
+        corrector = LinearRegression().fit(np.array(ap), np.array(at))
+        self._out_corrector_x = corrector  # stores full 2D corrector
+        corrected = corrector.predict(pred_all)
+        rmse_c = np.sqrt(np.mean((corrected - yc)**2, axis=0))
         print(f"  Post-corr RMSE x={rmse_c[0]:.1f}px y={rmse_c[1]:.1f}px diag={np.hypot(*rmse_c):.1f}px")
         self.calib_features=Xc; self.calib_targets=yc; self.is_calibrated=True
 
     def predict(self, feat):
         if not self.is_calibrated: return None
-        raw=self.model.predict(np.array(feat,np.float64).reshape(1,-1))
-        return self._out_corrector.predict(raw)[0] if self._out_corrector else raw[0]
+        f = np.array(feat, np.float64).reshape(1, -1)
+        px = float(self.model_x.predict(f[:, self._X_FEAT])[0])
+        py = float(self.model_y.predict(f[:, self._Y_FEAT])[0])
+        raw = np.array([[px, py]])
+        return self._out_corrector_x.predict(raw)[0] if self._out_corrector_x else raw[0]
 
     def per_point_accuracy(self):
         if not self.is_calibrated: return []
-        res=[]
-        for t in np.unique(self.calib_targets,axis=0):
-            m=np.all(self.calib_targets==t,axis=1)
-            rm=self.model.predict(self.calib_features[m]).mean(axis=0).reshape(1,-1)
-            p=self._out_corrector.predict(rm)[0] if self._out_corrector else rm[0]
-            res.append((t[0],t[1],p[0],p[1],float(np.linalg.norm(p-t))))
+        res = []
+        for t in np.unique(self.calib_targets, axis=0):
+            m = np.all(self.calib_targets == t, axis=1)
+            px = float(self.model_x.predict(self.calib_features[m][:, self._X_FEAT]).mean())
+            py = float(self.model_y.predict(self.calib_features[m][:, self._Y_FEAT]).mean())
+            raw = np.array([[px, py]])
+            p = self._out_corrector_x.predict(raw)[0] if self._out_corrector_x else raw[0]
+            res.append((t[0], t[1], p[0], p[1], float(np.linalg.norm(p - t))))
         return res
 
     def save(self, path, reliability=None):
         import joblib
-        joblib.dump({"model":self.model,"out_corrector":self._out_corrector,
-                     "best_model_name":self.best_model_name,"n_features":self._n_features,
-                     "reliability":reliability.norm_params() if reliability else None},path)
+        joblib.dump({
+            "model_x": self.model_x, "model_y": self.model_y,
+            "out_corrector": self._out_corrector_x,
+            "best_model_name_x": self.best_model_name_x,
+            "best_model_name_y": self.best_model_name_y,
+            "n_features": self._n_features,
+            "reliability": reliability.norm_params() if reliability else None,
+            "x_feat": self._X_FEAT, "y_feat": self._Y_FEAT,
+        }, path)
         print(f"[Calib] Saved → {path}")
 
     @classmethod
     def load(cls, path):
         import joblib
-        d=joblib.load(path); obj=cls()
-        obj.model=d["model"]; obj._out_corrector=d.get("out_corrector")
-        obj.best_model_name=d["best_model_name"]; obj._n_features=d["n_features"]
-        obj._reliability_params=d.get("reliability"); obj.is_calibrated=True
-        print(f"[Calib] Loaded ← {path} (model:{obj.best_model_name} dim:{obj._n_features})")
+        d = joblib.load(path); obj = cls()
+        obj.model_x = d.get("model_x"); obj.model_y = d.get("model_y")
+        obj._out_corrector_x = d.get("out_corrector")
+        obj.best_model_name_x = d.get("best_model_name_x", d.get("best_model_name", ""))
+        obj.best_model_name_y = d.get("best_model_name_y", "")
+        obj._n_features = d["n_features"]
+        obj._reliability_params = d.get("reliability"); obj.is_calibrated = True
+        print(f"[Calib] Loaded ← {path} (X:{obj.best_model_name_x} Y:{obj.best_model_name_y} dim:{obj._n_features})")
         return obj
 
 

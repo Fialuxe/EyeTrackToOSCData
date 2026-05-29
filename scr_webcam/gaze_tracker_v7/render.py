@@ -167,15 +167,41 @@ def draw_iris_and_sphere(frame, dbg, flipped=True):
         px_cy=int(cy); px_r=max(2,int(r_norm))
         cv2.circle(frame,(px_cx,px_cy),px_r,col,1,cv2.LINE_AA)
         cv2.circle(frame,(px_cx,px_cy),3,col,-1,cv2.LINE_AA)
-        if sdbg and sdbg.get('model')=='S' and 'gaze_local' in sdbg:
-            gl=sdbg['gaze_local']; ray=60
-            ex=px_cx+int(-gl[0]*ray); ey=px_cy+int(gl[1]*ray)
-            cv2.arrowedLine(frame,(px_cx,px_cy),(ex,ey),(200,80,255),2,cv2.LINE_AA,tipLength=0.3)
+        if sdbg and 'gaze_cam' in sdbg:
+            gc = sdbg['gaze_cam']
+            ray = 80
+            # gaze_cam is [dx, dy, dz]. X is positive right, Y is positive down.
+            ex = px_cx + int(-gc[0]*ray) if flipped else px_cx + int(gc[0]*ray)
+            ey = px_cy + int(gc[1]*ray)
+            cv2.arrowedLine(frame,(px_cx,px_cy),(ex,ey),(200,80,255),3,cv2.LINE_AA,tipLength=0.3)
+            
+            # also draw local gaze as a thinner, shorter line for reference
+            gl = sdbg.get('gaze_local')
+            if gl is not None:
+                lex = px_cx + int(-gl[0]*ray*0.5) if flipped else px_cx + int(gl[0]*ray*0.5)
+                ley = px_cy + int(gl[1]*ray*0.5)
+                cv2.line(frame,(px_cx,px_cy),(lex,ley),col,1,cv2.LINE_AA)
         model=sdbg.get('model','?') if sdbg else '?'
         yaw=sdbg.get('yaw',0) if sdbg else 0
         pitch=sdbg.get('pitch',0) if sdbg else 0
         cv2.putText(frame,f"{model} y={yaw:+.1f} p={pitch:+.1f}",
                     (px_cx-40,px_cy-px_r-6),cv2.FONT_HERSHEY_SIMPLEX,0.38,col,1,cv2.LINE_AA)
+                    
+    # Draw Absolute Head Pose Vector on the nose bridge
+    if hasattr(dbg, 'landmarks') and hasattr(dbg, 'R_head') and dbg.landmarks is not None and dbg.R_head is not None:
+        nose_3d = dbg.landmarks[168]
+        nx = int((1.0 - nose_3d.x) * w) if flipped else int(nose_3d.x * w)
+        ny = int(nose_3d.y * h)
+        
+        # R_head[:, 2] is Z IN, so -R_head[:, 2] is OUT (towards camera)
+        h_out = -dbg.R_head[:, 2]
+        ray_h = 100
+        hex_ = nx + int(-h_out[0]*ray_h) if flipped else nx + int(h_out[0]*ray_h)
+        hey_ = ny + int(h_out[1]*ray_h)
+        
+        cv2.arrowedLine(frame, (nx, ny), (hex_, hey_), (100, 255, 100), 3, cv2.LINE_AA, tipLength=0.25)
+        cv2.circle(frame, (nx, ny), 5, (100, 255, 100), -1, cv2.LINE_AA)
+        cv2.putText(frame, "HEAD", (hex_+5, hey_+5), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (100, 255, 100), 1, cv2.LINE_AA)
 
 
 def _draw_debug_overlay(frame, dbg, fx, fy, feat, r=0.5):
