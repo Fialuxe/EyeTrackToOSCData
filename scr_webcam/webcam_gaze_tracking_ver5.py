@@ -94,15 +94,25 @@ import warnings
 warnings.filterwarnings("ignore", message="SymbolDatabase.GetPrototype")
 
 # Fast stdlib / lightweight libs — always imported at module level
+print("Loading cv2...")
 import cv2
+print("Loading numpy...")
 import numpy as np
+print("Loading PIL...")
 from PIL import Image, ImageDraw, ImageFont as _PILImageFont
+print("Loading math...")
 import math
+print("Loading threading...")
 import threading
+print("Loading queue...")
 import queue
+print("Loading time...")
 import time
+print("Loading argparse...")
 import argparse
+print("Loading deque...")
 from collections import deque
+print("Loading lru_cache...")
 from functools import lru_cache
 
 # ── Heavy ML libraries are imported LAZILY inside the classes that use them ──
@@ -1619,7 +1629,7 @@ class GazeCalibrator:
         data = joblib.load(path)
         obj = cls()
         obj.model              = data["model"]
-        obj._out_corrector     = data.get("out_corrector", None)
+        obj._out_corrector                      = data.get("out_corrector", None)
         obj.best_model_name    = data["best_model_name"]
         obj._n_features        = data["n_features"]
         obj._reliability_params = data.get("reliability", None)
