@@ -93,10 +93,10 @@ class GazeCalibrator:
         self._n_features=None; self.calib_features=None; self.calib_targets=None
 
     # Feature slices for X (horizontal) and Y (vertical) models
-    # X: fused_yaw[0], head_yaw[2], eye_yaw_rel[4], trust_h[7], vergence[8], head_size[9]
-    # Y: fused_pitch[1], head_pitch[3], eye_pitch_rel[5], trust_v[6], vergence[8], head_size[9]
-    _X_FEAT = [0, 2, 4, 7, 8, 9]
-    _Y_FEAT = [1, 3, 5, 6, 8, 9]
+    # X: fused_yaw[0], head_yaw[2], eye_yaw_rel[4], trust_h[7], vergence[8], head_size[9], ox_norm[10]
+    # Y: fused_pitch[1], head_pitch[3], eye_pitch_rel[5], trust_v[6], vergence[8], head_size[9], oy_norm[11]
+    _X_FEAT = [0, 2, 4, 7, 8, 9, 10]
+    _Y_FEAT = [1, 3, 5, 6, 8, 9, 11]
 
     def _reject_outliers(self, X, y, phases=None):
         X_out,y_out,dropped=[],[],0; k=self._outlier_k

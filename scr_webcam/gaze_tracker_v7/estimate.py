@@ -449,7 +449,7 @@ class GazeEstimatorV7:
     Instantiated once in ``main()`` and passed to both the calibration
     session and the tracking loop.
     """
-    FEAT_DIM = 10
+    FEAT_DIM = 12
 
     def __init__(self, img_w: int, img_h: int,
                  blink_ratio: float = 0.75,
@@ -755,18 +755,30 @@ class GazeEstimatorV7:
         # As user moves closer, IOD in pixels increases proportionally → scale signal
         head_size = float(np.linalg.norm(all_pts[L_EYE_OUTER, :2] - all_pts[R_EYE_OUTER, :2]))
 
-        # ── 10-D ATWGF Feature Vector ───────────────────────────────
+        # Step 7: Normalised head translation (head lateral/vertical shift)
+        # tvec = [Ox, Oy, Oz] in mm (from _estimate_head_pose).
+        # ox_norm = Ox/Oz ≈ tan(horizontal_offset) ≈ horizontal_offset in radians.
+        # Converting to degrees keeps units consistent with head_yaw/pitch.
+        # Physical meaning: if user leans 5cm left at 60cm depth, ox_norm ≈ -4.8°.
+        # This is the angular position of the head centre as seen from the camera,
+        # which determines where the gaze ray hits the screen for a given gaze direction.
+        ox_norm_deg = math.degrees(math.atan2(float(tvec[0]), max(float(tvec[2]), 1.0)))  # deg
+        oy_norm_deg = math.degrees(math.atan2(float(tvec[1]), max(float(tvec[2]), 1.0)))  # deg
+
+        # ── 12-D ATWGF Feature Vector ───────────────────────────────
         features = np.array([
-            fused_yaw,          # [0] deg  trust-weighted absolute horizontal gaze
-            fused_pitch,        # [1] deg  trust-weighted absolute vertical gaze
-            head_yaw,           # [2] deg  head horizontal (ML fallback when trust<1)
-            head_pitch,         # [3] deg  head vertical   (ML fallback when trust<1)
-            eye_yaw_rel,        # [4] deg  eye horizontal relative to head
-            eye_pitch_rel,      # [5] deg  eye vertical relative to head
-            eye_trust_v,        # [6] [0,1] vertical confidence score
-            eye_trust_h,        # [7] [0,1] horizontal confidence score
-            vergence_proper,    # [8] deg  binocular convergence (distance proxy)
-            head_size,          # [9] px   IOD (camera-distance scale proxy)
+            fused_yaw,          # [0]  deg  trust-weighted absolute horizontal gaze
+            fused_pitch,        # [1]  deg  trust-weighted absolute vertical gaze
+            head_yaw,           # [2]  deg  head horizontal (ML fallback when trust<1)
+            head_pitch,         # [3]  deg  head vertical   (ML fallback when trust<1)
+            eye_yaw_rel,        # [4]  deg  eye horizontal relative to head
+            eye_pitch_rel,      # [5]  deg  eye vertical relative to head
+            eye_trust_v,        # [6]  [0,1] vertical confidence score
+            eye_trust_h,        # [7]  [0,1] horizontal confidence score
+            vergence_proper,    # [8]  deg  binocular convergence (distance proxy)
+            head_size,          # [9]  px   IOD (camera-distance scale proxy)
+            ox_norm_deg,        # [10] deg  head horizontal translation (angular)
+            oy_norm_deg,        # [11] deg  head vertical translation (angular)
         ], dtype=np.float64)
 
         dbg = GazeDebugInfo(
