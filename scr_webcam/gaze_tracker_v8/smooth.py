@@ -13,6 +13,88 @@ import math
 from collections import deque
 
 
+# ──────────────────────────────────────────────────────────────────────
+# One Euro Filter  (Casiez et al., CHI 2012)
+# ──────────────────────────────────────────────────────────────────────
+class OneEuroFilter:
+    """Adaptive low-pass filter for scalar real-time signals.
+
+    At rest (small velocity) the cutoff drops to ``mincutoff`` → very smooth.
+    During fast movement the cutoff rises with velocity → no lag on saccades.
+
+    Args:
+        freq:      Nominal sample rate (Hz). Overridden frame-by-frame when
+                   a real timestamp is supplied.
+        mincutoff: Cutoff frequency (Hz) when the signal is stationary.
+                   Lower = more jitter suppression.  Typical: 0.5–2.0.
+        beta:      Speed coefficient.  Higher = less lag during fast change.
+                   Unit matches the signal: use ~0.05 for degree-values,
+                   ~0.007 for pixel-values.
+        dcutoff:   Cutoff for the derivative low-pass (Hz).  Default 1.0 is
+                   usually fine — it smooths out noisy velocity estimates.
+    """
+
+    def __init__(self, freq: float = 60.0, mincutoff: float = 1.0,
+                 beta: float = 0.05, dcutoff: float = 1.0):
+        self._freq      = max(freq, 1e-9)
+        self._mincutoff = mincutoff
+        self._beta      = beta
+        self._dcutoff   = dcutoff
+        self._x:    float | None = None
+        self._dx:   float = 0.0
+        self._last_t: float | None = None
+
+    def _alpha(self, cutoff: float) -> float:
+        te  = 1.0 / self._freq
+        tau = 1.0 / (2.0 * math.pi * cutoff)
+        return 1.0 / (1.0 + tau / te)
+
+    def __call__(self, x: float, t: float = None) -> float:
+        # Update rate estimate from real timestamp when available
+        if t is not None and self._last_t is not None:
+            dt = t - self._last_t
+            if dt > 1e-6:
+                self._freq = 1.0 / dt
+        if t is not None:
+            self._last_t = t
+
+        # Derivative (velocity) with derivative low-pass
+        dx_raw    = (x - self._x) * self._freq if self._x is not None else 0.0
+        ad        = self._alpha(self._dcutoff)
+        self._dx  = ad * dx_raw + (1.0 - ad) * self._dx
+
+        # Adaptive cutoff and main filter
+        cutoff    = self._mincutoff + self._beta * abs(self._dx)
+        ax        = self._alpha(cutoff)
+        self._x   = ax * x + (1.0 - ax) * (self._x if self._x is not None else x)
+        return self._x  # type: ignore[return-value]
+
+    def reset(self):
+        self._x = None; self._dx = 0.0; self._last_t = None
+
+
+class OneEuroFilterVec2:
+    """One Euro Filter for 2-D signals (e.g. yaw+pitch angles, screen x+y).
+
+    Provides an ``update(x, y, t=None)`` method that matches the interface of
+    ``AdaptiveEMAFilter.update()`` so the two are drop-in replacements.
+    """
+
+    def __init__(self, freq: float = 60.0, mincutoff: float = 1.0,
+                 beta: float = 0.05, dcutoff: float = 1.0):
+        self._fx = OneEuroFilter(freq, mincutoff, beta, dcutoff)
+        self._fy = OneEuroFilter(freq, mincutoff, beta, dcutoff)
+
+    def __call__(self, x: float, y: float, t: float = None):
+        return self._fx(x, t), self._fy(y, t)
+
+    def update(self, x: float, y: float, t: float = None):
+        return self(x, y, t)
+
+    def reset(self):
+        self._fx.reset(); self._fy.reset()
+
+
 class AdaptiveEMAFilter:
     """Velocity-adaptive exponential moving average for 2D coordinates.
 

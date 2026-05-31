@@ -24,9 +24,11 @@ import time
 try:
     from . import config
     from .screen import GazeRay
+    from .smooth import OneEuroFilterVec2
 except ImportError:
     import config
     from screen import GazeRay
+    from smooth import OneEuroFilterVec2
 
 
 @dataclass
@@ -501,12 +503,19 @@ class GazeEstimatorV8:
         self._iris_r_ema = np.zeros(3, np.float64); self._iris_r_init = False
         self._iris_ema_alpha = iris_ema
 
-        # Sphere model EMA (independent per eye)
-        self._sphere_l_cache = np.zeros(2, np.float64); self._sphere_l_init = False
-        self._sphere_r_cache = np.zeros(2, np.float64); self._sphere_r_init = False
+        # One Euro Filter for per-eye sphere-model angles (yaw, pitch in degrees).
+        # Replaces the fixed-alpha EMA: aggressive smoothing at rest (fixation),
+        # transparent during saccades — both without trading one against the other.
+        _mc = getattr(config, 'OEF_MINCUTOFF_HZ', 1.2)
+        _b  = getattr(config, 'OEF_BETA',         0.05)
+        _dc = getattr(config, 'OEF_DCUTOFF_HZ',   1.0)
+        self._oef_l = OneEuroFilterVec2(freq=60.0, mincutoff=_mc, beta=_b, dcutoff=_dc)
+        self._oef_r = OneEuroFilterVec2(freq=60.0, mincutoff=_mc, beta=_b, dcutoff=_dc)
+
+        # Legacy EMA for gaze_cam vector (used only by ATWGF feature vector, not tracking)
         self._gaze_cam_l_ema = np.array([0., 0., 1.], np.float64)
         self._gaze_cam_r_ema = np.array([0., 0., 1.], np.float64)
-        self._sphere_ema = sphere_ema
+        self._sphere_ema = sphere_ema   # kept for gaze_cam legacy EMA
 
         print("[Loading] Ready (v7: sphere-model + starburst).", flush=True)
 
@@ -655,6 +664,9 @@ class GazeEstimatorV8:
             self._iris_r_ema = _ia*np.array([r_cx,r_cy,r_r])+(1-_ia)*self._iris_r_ema
         r_cx, r_cy, r_r = float(self._iris_r_ema[0]), float(self._iris_r_ema[1]), float(self._iris_r_ema[2])
 
+        # Timestamp for One Euro Filter rate estimation
+        _now = time.monotonic()
+
         # ── Compute eye rotation angles via sphere model ───────────
         # Project socket 3D points onto the face plane for better accuracy
         sock_l_3d = self._project_z_to_face_plane(
@@ -682,42 +694,36 @@ class GazeEstimatorV8:
             gz = math.sqrt(max(0, 1.0 - gx*gx - gy*gy))
             return yaw, pitch, np.array([gx, gy, gz], dtype=np.float64)
 
-        _sa = self._sphere_ema
+        _sa = self._sphere_ema  # still used for legacy gaze_cam EMA below
+
         if sphere_l is not None:
             s_yaw_l, s_pitch_l, gaze_cam_l, sdbg_l = sphere_l
-            raw_l = np.array([s_yaw_l, s_pitch_l], np.float64)
-            if not self._sphere_l_init:
-                self._sphere_l_cache[:] = raw_l; self._sphere_l_init = True
-                self._gaze_cam_l_ema = gaze_cam_l.copy()
-            self._sphere_l_cache = _sa*raw_l + (1-_sa)*self._sphere_l_cache
-            self._gaze_cam_l_ema = _sa*gaze_cam_l + (1-_sa)*self._gaze_cam_l_ema
-            
-            yaw_l, pitch_l = float(self._sphere_l_cache[0]), float(self._sphere_l_cache[1])
+            # One Euro Filter replaces the fixed-alpha EMA for sphere angles.
+            # At fixation the filter is nearly silent; during saccades it lets
+            # the full signal through — no manual alpha trade-off required.
+            yaw_l, pitch_l = self._oef_l(s_yaw_l, s_pitch_l, t=_now)
+            self._gaze_cam_l_ema = (_sa * gaze_cam_l
+                                    + (1.0 - _sa) * self._gaze_cam_l_ema)
             gaze_cam_l = self._gaze_cam_l_ema
             sdbg_l['yaw'] = yaw_l; sdbg_l['pitch'] = pitch_l
         else:
             yaw_l, pitch_l, gaze_cam_l = arcsin_fallback(
                 l_cx, float(l_outer[0]), float(l_inner[0]),
                 l_cy, float(l_top_avg[1]), float(l_bot_avg[1]))
-            sdbg_l = {'model':'A','yaw':yaw_l,'pitch':pitch_l}
+            sdbg_l = {'model': 'A', 'yaw': yaw_l, 'pitch': pitch_l}
 
         if sphere_r is not None:
             s_yaw_r, s_pitch_r, gaze_cam_r, sdbg_r = sphere_r
-            raw_r = np.array([s_yaw_r, s_pitch_r], np.float64)
-            if not self._sphere_r_init:
-                self._sphere_r_cache[:] = raw_r; self._sphere_r_init = True
-                self._gaze_cam_r_ema = gaze_cam_r.copy()
-            self._sphere_r_cache = _sa*raw_r + (1-_sa)*self._sphere_r_cache
-            self._gaze_cam_r_ema = _sa*gaze_cam_r + (1-_sa)*self._gaze_cam_r_ema
-            
-            yaw_r, pitch_r = float(self._sphere_r_cache[0]), float(self._sphere_r_cache[1])
+            yaw_r, pitch_r = self._oef_r(s_yaw_r, s_pitch_r, t=_now)
+            self._gaze_cam_r_ema = (_sa * gaze_cam_r
+                                    + (1.0 - _sa) * self._gaze_cam_r_ema)
             gaze_cam_r = self._gaze_cam_r_ema
             sdbg_r['yaw'] = yaw_r; sdbg_r['pitch'] = pitch_r
         else:
             yaw_r, pitch_r, gaze_cam_r = arcsin_fallback(
                 r_cx, float(r_outer[0]), float(r_inner[0]),
                 r_cy, float(r_top_avg[1]), float(r_bot_avg[1]))
-            sdbg_r = {'model':'A','yaw':yaw_r,'pitch':pitch_r}
+            sdbg_r = {'model': 'A', 'yaw': yaw_r, 'pitch': pitch_r}
 
         # Vergence: binocular yaw difference (larger for near targets)
         vergence = yaw_l + yaw_r
@@ -820,15 +826,70 @@ class GazeEstimatorV8:
         C_eye_l_mm = _px_to_mm(sdbg_l['C_eye'][:2]) if 'C_eye' in sdbg_l else _px_to_mm(l_mp)
         C_eye_r_mm = _px_to_mm(sdbg_r['C_eye'][:2]) if 'C_eye' in sdbg_r else _px_to_mm(r_mp)
 
-        # Gaze directions are already unit vectors in camera space (from sphere model)
-        gaze_dir_l = self._gaze_cam_l_ema.copy()
-        gaze_dir_r = self._gaze_cam_r_ema.copy()
-        gaze_dir_l /= np.linalg.norm(gaze_dir_l) + 1e-12
-        gaze_dir_r /= np.linalg.norm(gaze_dir_r) + 1e-12
+        # ── Gaze direction: proper 3-D rotation composition via R_head ──
+        #
+        # Correct approach (replaces the broken scalar angle-addition):
+        #   1. Reconstruct the eye-gaze unit vector in head-LOCAL space from
+        #      the sphere-model angles (yaw/pitch are head-local by definition).
+        #   2. Trust-weight the eye component toward head-forward [0,0,-1].
+        #   3. Rotate head-local → camera space via R_head.
+        #
+        # This makes gaze tracking robust to any head rotation or translation
+        # because R_head is re-estimated every frame from the face landmarks.
+        # Simple scalar addition of camera-space head angles with head-local
+        # eye angles (the previous approach) only works for small head turns
+        # and breaks for roll or combined yaw+pitch because the axes decouple.
+
+        _sphere_yaw_avg   = (yaw_l + yaw_r)   / 2.0   # head-local, right-positive
+        _sphere_pitch_avg = (pitch_l + pitch_r) / 2.0  # head-local, down-positive
+
+        # Head-yaw trust penalty: iris partially hidden when head turns >15°
+        _YAW_START = getattr(config, 'HEAD_YAW_TRUST_START_DEG', 15.0)
+        _YAW_END   = getattr(config, 'HEAD_YAW_TRUST_END_DEG',   40.0)
+        _yaw_pen   = float(np.clip(
+            (abs(head_yaw) - _YAW_START) / max(_YAW_END - _YAW_START, 1.0),
+            0.0, 0.7))
+        _eth_adj = eye_trust_h * (1.0 - _yaw_pen)
+        _etv_adj = eye_trust_v * (1.0 - _yaw_pen)
+
+        # Step 1: eye-gaze unit vector in head-local frame.
+        # Convention (from iris_sphere_gaze): gaze_local = R_head.T @ gaze_cam,
+        # with yaw = atan2(gaze_local[0], -gaze_local[2]) and
+        #      pitch = atan2(gaze_local[1], sqrt(gaze_local[0]^2 + gaze_local[2]^2)).
+        # Inverse: gaze_local = [sin(yr)*cos(pr), sin(pr), -cos(yr)*cos(pr)].
+        _yr_loc = math.radians(_sphere_yaw_avg)
+        _pr_loc = math.radians(_sphere_pitch_avg)
+        _eye_local = np.array([
+            math.sin(_yr_loc) * math.cos(_pr_loc),
+            math.sin(_pr_loc),
+            -math.cos(_yr_loc) * math.cos(_pr_loc),
+        ], dtype=np.float64)
+
+        # Step 2: trust-weighted blend toward head-forward [0,0,-1] in local frame.
+        # trust=1 → full eye rotation; trust=0 → head looks straight ahead.
+        _lx = _eth_adj * _eye_local[0]
+        _ly = _etv_adj * _eye_local[1]
+        _lz_sq = 1.0 - _lx * _lx - _ly * _ly
+        _lz = -math.sqrt(max(0.0, _lz_sq))
+        _gaze_local = np.array([_lx, _ly, _lz], dtype=np.float64)
+        _nrm = np.linalg.norm(_gaze_local)
+        if _nrm > 1e-9:
+            _gaze_local /= _nrm
+
+        # Step 3: rotate head-local → camera space via R_head.
+        # gaze_cam = R_head @ gaze_local
+        # This single matrix multiplication handles yaw, pitch, AND roll
+        # simultaneously, so any head orientation is compensated automatically.
+        gaze_dir_fused = R_head @ _gaze_local
+        norm_fd = np.linalg.norm(gaze_dir_fused)
+        if norm_fd < 1e-9:
+            gaze_dir_fused = np.array([0., 0., -1.], dtype=np.float64)
+        else:
+            gaze_dir_fused /= norm_fd
 
         gaze_rays = GazeRays(
-            left=GazeRay(origin=C_eye_l_mm, direction=gaze_dir_l),
-            right=GazeRay(origin=C_eye_r_mm, direction=gaze_dir_r),
+            left=GazeRay(origin=C_eye_l_mm, direction=gaze_dir_fused),
+            right=GazeRay(origin=C_eye_r_mm, direction=gaze_dir_fused),
         )
 
         dbg = GazeDebugInfo(

@@ -31,6 +31,27 @@ class GazeRay:
 
 
 # ──────────────────────────────────────────────────────────────────────
+# Mean gaze ray (stable for screen-distance viewing)
+# ──────────────────────────────────────────────────────────────────────
+def mean_gaze_ray(rays) -> Optional[GazeRay]:
+    """Return a single GazeRay that is the average of both eyes.
+
+    For screen-distance gaze the two eye rays are nearly parallel
+    (convergence angle < 6°), so binocular_intersect is ill-conditioned.
+    Averaging the directions is numerically stable and sufficient for
+    intersecting with a screen plane.
+    """
+    origin = (rays.left.origin + rays.right.origin) / 2.0
+    d_l = rays.left.direction  / (np.linalg.norm(rays.left.direction)  + 1e-12)
+    d_r = rays.right.direction / (np.linalg.norm(rays.right.direction) + 1e-12)
+    d = (d_l + d_r) / 2.0
+    norm = np.linalg.norm(d)
+    if norm < 1e-9:
+        return None
+    return GazeRay(origin=origin, direction=d / norm)
+
+
+# ──────────────────────────────────────────────────────────────────────
 # Binocular ray intersection
 # ──────────────────────────────────────────────────────────────────────
 def binocular_intersect(left: GazeRay, right: GazeRay) -> tuple[np.ndarray, float]:
@@ -114,16 +135,19 @@ class ScreenPlane:
         self._samples: dict[tuple, CornerSample] = {}  # (tx,ty) → CornerSample
         self.is_fitted = False
 
-        # Fitted plane geometry
+        # Fitted plane geometry (used for diagnostics / reprojection display)
         self._normal: Optional[np.ndarray] = None    # unit normal (3,)
         self._origin: Optional[np.ndarray] = None    # point on plane (TL corner, mm)
-        # Screen basis vectors on the plane
-        self._u: Optional[np.ndarray] = None   # screen-right direction (TL→TR)
-        self._v: Optional[np.ndarray] = None   # screen-down  direction (TL→BL)
-        self._u_len: float = 1.0               # mm per pixel, horizontal
-        self._v_len: float = 1.0               # mm per pixel, vertical
-        # Corner 3-D positions (for diagnostics)
+        self._u: Optional[np.ndarray] = None
+        self._v: Optional[np.ndarray] = None
+        self._u_len: float = 1.0
+        self._v_len: float = 1.0
         self.corners_3d: dict[tuple, np.ndarray] = {}
+
+        # Homography: (X_hit, Y_hit) at Z=0 → (sx, sy) screen pixels.
+        # Primary mapping path — handles X/Y coupling and vertical compression
+        # that the plane-fit approach cannot correct.
+        self._H: Optional[np.ndarray] = None   # (3,3) float64
 
     # ── Calibration API ──────────────────────────────────────────────
 
@@ -226,28 +250,98 @@ class ScreenPlane:
               f"{self._u_len*self.W:.0f}×{self._v_len*self.H:.0f}mm")
         return True
 
+    def fit_homography(self, min_samples: int = 5) -> bool:
+        """Fit a perspective homography from Z=0 hit points to screen pixels.
+
+        This is the primary mapping path.  Unlike the plane-fit approach, the
+        homography directly learns the (X_hit, Y_hit) → (sx, sy) transform
+        from the observed calibration hits, so any vertical compression, X-Y
+        coupling, or coordinate-system flip in the gaze direction is absorbed.
+
+        Requires at least 4 corners with min_samples each.
+        """
+        import cv2 as _cv2
+        ready = {k: s for k, s in self._samples.items()
+                 if len(s.points_3d) >= min_samples}
+        if len(ready) < 4:
+            print(f"[ScreenPlane] fit_homography needs 4 corners, have {len(ready)}")
+            return False
+
+        src_pts = np.array(
+            [[s.mean_3d()[0], s.mean_3d()[1]] for s in ready.values()],
+            dtype=np.float32)
+        dst_pts = np.array(
+            [[k[0], k[1]] for k in ready.keys()],
+            dtype=np.float32)
+
+        H, _ = _cv2.findHomography(src_pts, dst_pts, 0)
+        if H is None:
+            print("[ScreenPlane] fit_homography: cv2.findHomography failed")
+            return False
+
+        self._H = H.astype(np.float64)
+        self.is_fitted = True
+        res = dst_pts - self._apply_H(src_pts)
+        residual = float(np.mean(np.linalg.norm(res, axis=1)))
+        print(f"[ScreenPlane] Homography fitted  residual={residual:.1f}px")
+        return True
+
+    def _apply_H(self, pts_xy: np.ndarray) -> np.ndarray:
+        """Apply homography to Nx2 array of (X, Y) hit points → Nx2 screen pixels."""
+        ones = np.ones((len(pts_xy), 1), dtype=np.float64)
+        pts_h = np.hstack([pts_xy.astype(np.float64), ones])   # Nx3
+        out = (self._H @ pts_h.T).T                             # Nx3
+        w = out[:, 2:3]
+        w = np.where(np.abs(w) < 1e-9, 1e-9, w)
+        return out[:, :2] / w
+
     # ── Tracking API ─────────────────────────────────────────────────
 
-    def ray_to_screen(self, ray: GazeRay) -> Optional[tuple[float, float]]:
-        """Intersect a gaze ray with the screen plane → screen pixel (sx, sy).
+    def _project_ray_to_Z0(self, ray: GazeRay) -> Optional[np.ndarray]:
+        """Project a gaze ray to Z=0 (camera plane).  Returns (X, Y) or None."""
+        d = ray.direction / (np.linalg.norm(ray.direction) + 1e-12)
+        dz = d[2]
+        if abs(dz) < 0.05:
+            return None
+        t = -ray.origin[2] / dz
+        if t <= 0:
+            return None
+        hit = ray.origin + t * d
+        return hit[:2]
 
-        Returns None if the ray is parallel to the plane or hits behind the camera.
+    def ray_to_screen(self, ray: GazeRay) -> Optional[tuple[float, float]]:
+        """Map a gaze ray to screen pixel (sx, sy).
+
+        Uses the homography (primary) when fitted; falls back to the geometric
+        plane intersection otherwise.
         """
         if not self.is_fitted:
             return None
+        if self._H is not None:
+            return self._ray_to_screen_hom(ray)
+        return self._ray_to_screen_plane(ray)
 
+    def _ray_to_screen_hom(self, ray: GazeRay) -> Optional[tuple[float, float]]:
+        """Homography-based mapping: project ray to Z=0, apply H."""
+        hit_xy = self._project_ray_to_Z0(ray)
+        if hit_xy is None:
+            return None
+        pt = self._H @ np.array([hit_xy[0], hit_xy[1], 1.0])
+        w = pt[2]
+        if abs(w) < 1e-9:
+            return None
+        return float(pt[0] / w), float(pt[1] / w)
+
+    def _ray_to_screen_plane(self, ray: GazeRay) -> Optional[tuple[float, float]]:
+        """Geometric plane-intersection fallback."""
         d = ray.direction / (np.linalg.norm(ray.direction) + 1e-12)
         denom = float(self._normal @ d)
         if abs(denom) < 1e-6:
-            return None  # ray parallel to screen
-
+            return None
         t = float(self._normal @ (self._origin - ray.origin)) / denom
         if t < 0:
-            return None  # intersection behind camera
-
+            return None
         hit = ray.origin + t * d
-
-        # Project onto screen coordinate system
         delta = hit - self._origin
         sx = float(self._u @ delta) / self._u_len
         sy = float(self._v @ delta) / self._v_len
@@ -274,6 +368,7 @@ class ScreenPlane:
             "u": self._u, "v": self._v,
             "u_len": self._u_len, "v_len": self._v_len,
             "corners_3d": self.corners_3d,
+            "H_hom": self._H,
         }, path)
         print(f"[ScreenPlane] Saved → {path}")
 
@@ -286,6 +381,7 @@ class ScreenPlane:
         obj._u       = d["u"];       obj._v      = d["v"]
         obj._u_len   = d["u_len"];   obj._v_len  = d["v_len"]
         obj.corners_3d = d.get("corners_3d", {})
+        obj._H = d.get("H_hom", None)
         obj.is_fitted = True
         print(f"[ScreenPlane] Loaded ← {path}")
         return obj

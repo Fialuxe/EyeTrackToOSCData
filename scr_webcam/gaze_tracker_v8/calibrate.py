@@ -25,12 +25,34 @@ import math
 
 try:
     from . import config
-    from .screen import ScreenPlane, binocular_intersect, GazeRay
+    from .screen import ScreenPlane, mean_gaze_ray, GazeRay
     from .render import put_text_ja, draw_head_pose_hud
+    from .calib_logger import CalibLogger
 except ImportError:
     import config
-    from screen import ScreenPlane, binocular_intersect, GazeRay
+    from screen import ScreenPlane, mean_gaze_ray, GazeRay
     from render import put_text_ja, draw_head_pose_hud
+    from calib_logger import CalibLogger
+
+
+def _ray_to_3d_at_depth(rays, Z_mm: float):
+    """Cast mean binocular gaze ray to the screen plane (Z≈0).
+
+    Coordinate convention: camera at Z=0, user at Z≈+600mm.
+    Gaze toward the screen has direction[2] < 0  (pointing back toward Z=0).
+    We project to Z=0 (the screen/camera plane).
+    """
+    ray = mean_gaze_ray(rays)
+    if ray is None:
+        return None
+    dz = ray.direction[2]
+    if abs(dz) < 0.05:   # ray nearly parallel to screen — skip
+        return None
+    # Project to Z=0
+    t = -ray.origin[2] / dz
+    if t <= 0:
+        return None
+    return ray.at(t)
 
 
 # ──────────────────────────────────────────────────────────────────────
@@ -131,7 +153,8 @@ def capture_corners(est, cam, screen: ScreenPlane,
                     capture_secs: float = 2.0,
                     min_frames: int = 15,
                     max_vergence_dist_mm: float = 40.0,
-                    top_bar_px: int = 56) -> bool:
+                    top_bar_px: int = 56,
+                    logger: "CalibLogger | None" = None) -> bool:
     """Show each calibration target, collect binocular fixation samples.
 
     For each target point:
@@ -172,6 +195,7 @@ def capture_corners(est, cam, screen: ScreenPlane,
             # ── Capture phase ────────────────────────────────────────
             cs = time.time()
             n_captured = 0
+            n_rejected = 0
             while True:
                 dt = time.time() - cs
                 if dt > capture_secs:
@@ -183,12 +207,19 @@ def capture_corners(est, cam, screen: ScreenPlane,
                 feat, blink, dbg = est.process(frame)
 
                 if feat is not None and not blink and dbg and dbg.gaze_rays is not None:
-                    rays = dbg.gaze_rays
-                    pt3d, dist = binocular_intersect(rays.left, rays.right)
-                    screen.add_corner_sample(tx, ty, pt3d, dist,
-                                             max_vergence_dist_mm)
-                    if dist <= max_vergence_dist_mm:
+                    pt3d = _ray_to_3d_at_depth(dbg.gaze_rays, dbg.Z_mm)
+                    accepted = pt3d is not None
+                    if accepted:
+                        screen.add_corner_sample(tx, ty, pt3d, 0.0, 0.0)
                         n_captured += 1
+                    else:
+                        n_rejected += 1
+                    if logger is not None:
+                        logger.log_frame(ci, label_en, tx, ty,
+                                         dbg, pt3d, None, accepted)
+                elif logger is not None and feat is not None and not blink and dbg is not None:
+                    logger.log_frame(ci, label_en, tx, ty,
+                                     dbg, None, None, False)
 
                 if dbg:
                     draw_head_pose_hud(canvas, dbg.head_yaw, dbg.head_pitch)
@@ -208,6 +239,14 @@ def capture_corners(est, cam, screen: ScreenPlane,
 
             if n_captured >= min_frames:
                 print(f"  [{label_en}] ({tx},{ty})  {n_captured} frames captured")
+                if logger is not None:
+                    key = (float(tx), float(ty))
+                    s = screen._samples.get(key)
+                    mean_3d = s.mean_3d() if s and s.points_3d else None
+                    std_3d  = s.std_3d()  if s and s.points_3d else 0.0
+                    logger.log_corner_summary(ci, label_en, tx, ty,
+                                              n_captured, n_rejected,
+                                              mean_3d, std_3d)
                 break
             else:
                 print(f"  [{label_en}] ({tx},{ty})  only {n_captured} frames "
@@ -237,6 +276,7 @@ def run_geometric_calibration(est, cam, W: int, H: int,
                                min_frames: int = 15,
                                extra_center: bool = True,
                                max_vergence_dist_mm: float = 40.0,
+                               logger: "CalibLogger | None" = None,
                                ) -> "ScreenPlane | None":
     """Run the full v8 geometric calibration.
 
@@ -266,7 +306,8 @@ def run_geometric_calibration(est, cam, W: int, H: int,
     ok = capture_corners(est, cam, screen, W, H, win_name, targets,
                          pulse_secs=pulse_secs, capture_secs=capture_secs,
                          min_frames=min_frames,
-                         max_vergence_dist_mm=max_vergence_dist_mm)
+                         max_vergence_dist_mm=max_vergence_dist_mm,
+                         logger=logger)
     if not ok:
         return None
 
@@ -288,6 +329,11 @@ def run_geometric_calibration(est, cam, W: int, H: int,
     cv2.waitKey(1)
 
     success = screen.fit(min_samples=min_frames)
+    if success:
+        screen.fit_homography(min_samples=min_frames)
+    if success and logger is not None:
+        logger.log_fit_result(screen)
+        logger.log_reprojection(screen.reprojection_errors())
     if not success:
         fail_canvas = np.zeros((H, W, 3), np.uint8)
         cv2.putText(fail_canvas,
@@ -298,6 +344,260 @@ def run_geometric_calibration(est, cam, W: int, H: int,
         cv2.waitKey(3000)
         return None
 
+    return screen
+
+
+# ──────────────────────────────────────────────────────────────────────
+# Game-like cursor-follow calibration
+# ──────────────────────────────────────────────────────────────────────
+
+# 15 target positions as screen fractions (x, y).
+# Spiral-outward order: center → inner ring → corners → edges
+_CURSOR_TARGET_FRACS = [
+    (0.50, 0.50),                               # 0  centre
+    (0.25, 0.25), (0.75, 0.25),                 # 1-2  inner top
+    (0.75, 0.75), (0.25, 0.75),                 # 3-4  inner bottom
+    (0.05, 0.05), (0.95, 0.05),                 # 5-6  corners top
+    (0.95, 0.95), (0.05, 0.95),                 # 7-8  corners bottom
+    (0.50, 0.05), (0.95, 0.28),                 # 9-10 top-mid, right-high
+    (0.95, 0.72), (0.50, 0.95),                 # 11-12 right-low, bottom-mid
+    (0.05, 0.72), (0.05, 0.28),                 # 13-14 left-low, left-high
+]
+
+
+def _hsv_to_bgr(h: int, s: int = 210, v: int = 255) -> tuple:
+    """Quick HSV→BGR for OpenCV (h in [0,179])."""
+    arr = cv2.cvtColor(
+        np.array([[[h, s, v]]], dtype=np.uint8), cv2.COLOR_HSV2BGR)
+    b, g, r = int(arr[0, 0, 0]), int(arr[0, 0, 1]), int(arr[0, 0, 2])
+    return (b, g, r)
+
+
+def _ease_out_cubic(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    return 1.0 - (1.0 - t) ** 3
+
+
+def run_cursor_calibration(
+        est, cam, W: int, H: int, win_name: str,
+        move_secs: float   = None,
+        wait_secs: float   = None,
+        capture_secs: float = None,
+        flash_secs: float  = None,
+        min_frames: int    = None,
+        max_vergence_dist_mm: float = 40.0,
+        logger = None,
+) -> "ScreenPlane | None":
+    """Game-like cursor-follow calibration.
+
+    A dot moves smoothly across 15 positions covering the whole screen.
+    The user follows it with their eyes; gaze samples are captured
+    automatically when the dot is stationary.
+
+    Returns a fitted ScreenPlane (with homography) or None on ESC.
+    """
+    move_secs    = move_secs    or config.CURSOR_CALIB_MOVE_SECS
+    wait_secs    = wait_secs    or config.CURSOR_CALIB_WAIT_SECS
+    capture_secs = capture_secs or config.CURSOR_CALIB_CAPTURE_SECS
+    flash_secs   = flash_secs   or config.CURSOR_CALIB_FLASH_SECS
+    min_frames   = min_frames   or config.CURSOR_CALIB_MIN_FRAMES
+
+    targets = [(int(fx * W), int(fy * H)) for fx, fy in _CURSOR_TARGET_FRACS]
+    N = len(targets)
+    screen = ScreenPlane(screen_w_px=W, screen_h_px=H)
+
+    # ── Intro screen ──────────────────────────────────────────────────
+    intro = np.zeros((H, W, 3), np.uint8)
+    put_text_ja(intro, "ドットを目で追ってください",
+                (W // 2 - 240, H // 2 - 30), 32, (80, 200, 255))
+    cv2.putText(intro, "Follow the dot with your eyes.  Starting in 2s...",
+                (W // 2 - 320, H // 2 + 30),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (160, 160, 160), 1)
+    cv2.imshow(win_name, intro)
+    cv2.waitKey(2000)
+
+    # ── State machine ────────────────────────────────────────────────
+    # States: MOVING → WAITING → CAPTURING → FLASH
+    state       = 'MOVING'
+    t_state     = 0.0
+    t_last      = time.time()
+    target_idx  = 0
+    n_captured  = 0
+    n_retries   = 0
+
+    dot_x = float(W // 2)
+    dot_y = float(H // 2)
+    move_src_x, move_src_y = dot_x, dot_y
+
+    # Particles: list of (cx, cy, radius, alpha, color)
+    particles: list = []
+
+    captured_pos: list[tuple] = []   # positions already captured (for ghost dots)
+
+    print(f"\n=== Cursor Calibration ({N} targets) ===")
+
+    while True:
+        # ── Timing ────────────────────────────────────────────────────
+        now = time.time()
+        dt  = min(now - t_last, 0.05)   # cap at 50ms (handles freeze)
+        t_last = now
+        t_state += dt
+
+        # ── Camera frame ──────────────────────────────────────────────
+        frame = cam.read()
+        if frame is None:
+            cv2.waitKey(1); continue
+
+        feat, blink, dbg = est.process(frame)
+        tx, ty = targets[target_idx]
+        hue = (target_idx * 12) % 180
+        color = _hsv_to_bgr(hue)
+
+        # ── State transitions ─────────────────────────────────────────
+        if state == 'MOVING':
+            t = _ease_out_cubic(t_state / move_secs)
+            dot_x = move_src_x + (tx - move_src_x) * t
+            dot_y = move_src_y + (ty - move_src_y) * t
+            if t_state >= move_secs:
+                dot_x, dot_y = float(tx), float(ty)
+                state = 'WAITING'; t_state = 0.0
+
+        elif state == 'WAITING':
+            if t_state >= wait_secs:
+                state = 'CAPTURING'; t_state = 0.0; n_captured = 0
+
+        elif state == 'CAPTURING':
+            if feat is not None and not blink and dbg and dbg.gaze_rays:
+                pt3d = _ray_to_3d_at_depth(dbg.gaze_rays, dbg.Z_mm)
+                if pt3d is not None:
+                    screen.add_corner_sample(tx, ty, pt3d,
+                                             0.0, max_vergence_dist_mm)
+                    n_captured += 1
+            if t_state >= capture_secs:
+                if n_captured >= min_frames:
+                    state = 'FLASH'; t_state = 0.0
+                    captured_pos.append((int(dot_x), int(dot_y)))
+                    print(f"  [{target_idx+1}/{N}] ({tx},{ty})  "
+                          f"{n_captured} frames  ✓")
+                    # Spawn particles
+                    for _ in range(6):
+                        particles.append([dot_x, dot_y, 0.0, 1.0, color])
+                else:
+                    n_retries += 1
+                    if n_retries >= 3:
+                        print(f"  [{target_idx+1}/{N}] ({tx},{ty})  "
+                              f"skipped after 3 retries")
+                        state = 'FLASH'; t_state = 0.0
+                        captured_pos.append((int(dot_x), int(dot_y)))
+                    else:
+                        print(f"  [{target_idx+1}/{N}] only {n_captured} frames, retry {n_retries}")
+                        t_state = 0.0; n_captured = 0
+
+        elif state == 'FLASH':
+            if t_state >= flash_secs:
+                target_idx += 1
+                if target_idx >= N:
+                    break
+                move_src_x, move_src_y = dot_x, dot_y
+                n_retries = 0
+                state = 'MOVING'; t_state = 0.0
+
+        # ── Update particles ──────────────────────────────────────────
+        alive = []
+        for p in particles:
+            p[2] += dt * 220   # grow radius
+            p[3] -= dt * 3.0   # fade
+            if p[3] > 0:
+                alive.append(p)
+        particles = alive
+
+        # ── Draw ──────────────────────────────────────────────────────
+        canvas = np.full((H, W, 3), (20, 20, 20), dtype=np.uint8)
+
+        # Ghost dots (already captured)
+        for gx, gy in captured_pos:
+            cv2.circle(canvas, (gx, gy), 8, (0, 160, 80), -1)
+            cv2.circle(canvas, (gx, gy), 8, (0, 255, 120), 1)
+
+        # Particles
+        for px_, py_, pr_, pa_, pc_ in particles:
+            alpha = max(0.0, pa_)
+            c = tuple(int(ch * alpha) for ch in pc_)
+            cv2.circle(canvas, (int(px_), int(py_)), int(pr_), c, 2)
+
+        # Flash overlay
+        if state == 'FLASH':
+            flash_a = max(0.0, 1.0 - t_state / flash_secs) * 0.4
+            overlay = canvas.copy()
+            overlay[:] = (255, 255, 255)
+            cv2.addWeighted(overlay, flash_a, canvas, 1 - flash_a, 0, canvas)
+
+        # Main dot
+        cx_, cy_ = int(dot_x), int(dot_y)
+        if state in ('WAITING', 'CAPTURING'):
+            # Outer pulsing ring
+            pulse = 1.0 + 0.15 * math.sin(now * 8)
+            cv2.circle(canvas, (cx_, cy_), int(46 * pulse), color, 2)
+
+        if state == 'CAPTURING':
+            # Progress arc
+            prog = min(t_state / capture_secs, 1.0)
+            end_angle = -90 + int(360 * prog)
+            cv2.ellipse(canvas, (cx_, cy_), (38, 38), 0,
+                        -90, end_angle, color, 4)
+
+        if state == 'MOVING':
+            cv2.circle(canvas, (cx_, cy_), 28, color, 2)
+
+        cv2.circle(canvas, (cx_, cy_), 22, color, -1)
+        cv2.circle(canvas, (cx_, cy_), 6, (255, 255, 255), -1)
+
+        # Head-pose HUD
+        if dbg:
+            draw_head_pose_hud(canvas, dbg.head_yaw, dbg.head_pitch)
+
+        # Progress bar (top)
+        bar_h = 36
+        cv2.rectangle(canvas, (0, 0), (W, bar_h), (30, 30, 30), -1)
+        seg_w = (W - 40) // N
+        for i in range(N):
+            bx = 20 + i * seg_w
+            col_seg = _hsv_to_bgr((i * 12) % 180) if i < len(captured_pos) else (55, 55, 55)
+            cv2.rectangle(canvas, (bx + 1, 6), (bx + seg_w - 2, bar_h - 6), col_seg, -1)
+        cv2.putText(canvas,
+                    f"{len(captured_pos)}/{N} captured  |  "
+                    f"{'tracking' if feat is not None else 'no face'}",
+                    (W - 350, bar_h - 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (180, 180, 180), 1)
+
+        cv2.imshow(win_name, canvas)
+        if cv2.waitKey(16) & 0xFF == 27:
+            return None
+
+    # ── Fit ───────────────────────────────────────────────────────────
+    print(f"\n=== Fitting ({screen.n_corners_ready(min_samples=3)} targets ready) ===")
+    success = screen.fit(min_samples=3)
+    if success:
+        screen.fit_homography(min_samples=3)
+    if not success:
+        cv2.putText(np.zeros((H, W, 3), np.uint8),
+                    "Calibration failed.", (W // 2 - 200, H // 2),
+                    cv2.FONT_HERSHEY_SIMPLEX, 1.0, (50, 50, 255), 2)
+        cv2.waitKey(2000)
+        return None
+
+    # Done screen
+    done_canvas = np.full((H, W, 3), (20, 20, 20), dtype=np.uint8)
+    for gx, gy in captured_pos:
+        cv2.circle(done_canvas, (gx, gy), 10, (0, 220, 100), -1)
+    put_text_ja(done_canvas, "キャリブレーション完了！",
+                (W // 2 - 200, H // 2 - 20), 36, (80, 255, 160))
+    cv2.putText(done_canvas,
+                f"Captured {len(captured_pos)} points — starting tracking",
+                (W // 2 - 300, H // 2 + 40),
+                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (160, 160, 160), 1)
+    cv2.imshow(win_name, done_canvas)
+    cv2.waitKey(1500)
     return screen
 
 
