@@ -200,21 +200,15 @@ class ScreenPlane:
             normal = -normal
         self._normal = normal
 
-        # Identify the four screen-pixel corners
-        # We need TL, TR, BL, BR in screen pixel space
+        # Identify the four screen-pixel corners by proximity to the actual
+        # screen corner pixels.  This works correctly for any number of
+        # calibration targets (4, 5, 9, 15, …).
         keys = list(pts_3d.keys())
-        # Sort by screen pixel position
-        tl_key = min(keys, key=lambda k: k[0] + k[1])          # smallest x+y
-        tr_key = min(keys, key=lambda k: -k[0] + k[1])         # largest x, smallest y
-        bl_key = min(keys, key=lambda k: k[0] + (-k[1]))       # smallest x, largest y... wait
-
-        # More robust: sort by x then y
-        sorted_by_x = sorted(keys, key=lambda k: k[0])
-        left_keys  = sorted(sorted_by_x[:2], key=lambda k: k[1])  # top-left, bottom-left
-        right_keys = sorted(sorted_by_x[2:], key=lambda k: k[1])  # top-right, bottom-right
-
-        tl_key = left_keys[0];  bl_key = left_keys[1]
-        tr_key = right_keys[0]; br_key = right_keys[1]
+        W, H = float(self.W), float(self.H)
+        tl_key = min(keys, key=lambda k: math.hypot(k[0],     k[1]))
+        tr_key = min(keys, key=lambda k: math.hypot(k[0] - W, k[1]))
+        bl_key = min(keys, key=lambda k: math.hypot(k[0],     k[1] - H))
+        br_key = min(keys, key=lambda k: math.hypot(k[0] - W, k[1] - H))
 
         p_tl = pts_3d[tl_key]
         p_tr = pts_3d[tr_key]

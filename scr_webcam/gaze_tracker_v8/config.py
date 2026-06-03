@@ -62,6 +62,10 @@ OUTLIER_MAD_K             = 2.5   # kept for ReliabilityEstimator compat
 # Pitch convention (positive = DOWN) → eye_pitch = -vear_v × SCALE
 VEAR_TO_DEG_SCALE         = 0.8   # deg / vear_v unit  (tune if needed)
 
+# ── Eyeball geometry (mm) ────────────────────────────────────────────
+# Used by the 3D sphere-ray intersection model in iris_sphere_gaze.
+R_EYE_MM = 12.0   # anatomical eyeball radius (mm); human average ≈ 11.5–12.5 mm
+
 # ── Head-yaw trust penalty ────────────────────────────────────────────
 # When the head turns away from centre the iris becomes partially hidden,
 # reducing sphere-model reliability.  eye_trust is multiplied by

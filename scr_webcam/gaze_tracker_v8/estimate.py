@@ -334,63 +334,101 @@ def iris_sphere_gaze(iris_cx: float, iris_cy: float,
                      socket_pts_3d: np.ndarray,
                      R_iris_2d: float,
                      R_head: np.ndarray,
+                     Z_mm: float,
+                     img_w: int,
+                     img_h: int,
                      ) -> tuple[float, float, np.ndarray, dict] | None:
-    """Compute per-eye yaw/pitch in head-local coordinates via a sphere model.
+    """Compute per-eye gaze direction via 3D sphere-ray intersection in camera space (mm).
 
-    Called by ``GazeEstimatorV7.process()`` once per eye per frame.
+    All computation is performed in a single consistent 3-D coordinate system
+    (camera space, unit = mm).  This eliminates the systematic bias that arose
+    when the previous pixel-space sphere model mixed the 2-D iris pixel position
+    with the 3-D eyeball-centre X/Y components: on a rotated face, the face-normal
+    depth offset contributed a spurious horizontal displacement to C_eye that was
+    incorrectly interpreted as an eye rotation.
 
-    The eyeball is modelled as a sphere (R_eye ≈ 1.98 × R_iris).
-    The iris centre is constrained to lie on the sphere surface, so its
-    z-coordinate is derived from the spherical constraint.  The resulting
-    3-D gaze vector is rotated into head-local space via R_head^T to
-    remove head-pose contribution.
+    Algorithm:
+      1. Convert socket landmarks to camera-space mm → eyeball centre C_mm.
+      2. Form a camera ray d through the detected iris pixel.
+      3. Intersect d with the eyeball sphere (radius R_EYE_MM) to get iris_3d_mm.
+      4. gaze_cam = iris_3d_mm − C_mm  (pure 3-D, head-pose invariant).
+      5. gaze_local = R_head.T @ gaze_cam  (head-local gaze).
 
-    Returns:
-        (yaw_deg, pitch_deg, debug_dict) or None if the iris falls
-        outside the sphere (extreme eccentricity / occlusion).
+    Args:
+        iris_cx, iris_cy : Starburst-refined iris centre (image pixels).
+        socket_pts_3d    : (N, 3) socket landmarks in isotropic pixel space.
+        R_iris_2d        : iris radius in pixels (kept for API compatibility, unused).
+        R_head           : (3, 3) head rotation from _estimate_head_pose.
+        Z_mm             : head depth in mm (tvec[2] from IOD-based estimation).
+        img_w, img_h     : image dimensions in pixels.
+
+    Returns (yaw_deg, pitch_deg, gaze_cam_unit, debug_dict) or None.
     """
-    R_eye = R_iris_2d * config.R_EYE_TO_IRIS_RATIO
+    fl = float(img_w)
+    cx = img_w / 2.0
+    cy = img_h / 2.0
 
-    # Eyeball centre: mean of socket landmarks − face normal × depth
-    socket_3d   = socket_pts_3d.mean(axis=0)
-    face_outward = -R_head[:, 2]   # R_head Z points IN, so outward is -Z
-    C_eye = socket_3d - face_outward * (R_eye * config.C_EYE_DEPTH_RATIO)
+    # ── Eyeball centre in camera space (mm) ──────────────────────────────
+    # Project socket pixel mean to mm, then offset along face normal into head.
+    sock_px   = socket_pts_3d.mean(axis=0)
+    socket_mm = np.array([
+        (sock_px[0] - cx) * Z_mm / fl,
+        (sock_px[1] - cy) * Z_mm / fl,
+        Z_mm,
+    ], dtype=np.float64)
 
-    dx = iris_cx - C_eye[0]
-    dy = iris_cy - C_eye[1]
-    r_lat_sq = dx*dx + dy*dy
+    R_eye_mm  = config.R_EYE_MM
+    # Place eyeball centre exactly R_EYE_MM behind the socket along the face normal.
+    # This guarantees: iris_px == socket_px  →  gaze_local = [0,0,−1]  (yaw=0),
+    # which is the correct geometric invariant for the sphere-ray model.
+    C_mm = socket_mm + R_head[:, 2] * R_eye_mm
 
-    r_lat_max = R_eye * 0.98
-    if r_lat_sq >= r_lat_max * r_lat_max:
-        # Clamp to sphere boundary instead of returning None
-        r_lat = math.hypot(dx, dy)
-        if r_lat > 0:
-            dx = (dx / r_lat) * r_lat_max
-            dy = (dy / r_lat) * r_lat_max
-            r_lat_sq = dx*dx + dy*dy
-        else:
-            return None
+    # ── Camera ray direction to iris (unit vector) ────────────────────────
+    d = np.array([
+        (iris_cx - cx) / fl,
+        (iris_cy - cy) / fl,
+        1.0,
+    ], dtype=np.float64)
+    d /= np.linalg.norm(d)
 
-    # Derive z from spherical constraint.
-    # The iris is on the front of the eye, so it is CLOSER to the camera than C_eye.
-    # In OpenCV, +Z is depth (away from camera). So the vector from center to iris points OUT (-Z).
-    dz = -math.sqrt(R_eye*R_eye - r_lat_sq)
+    # ── Sphere-ray intersection ────────────────────────────────────────────
+    # ||t·d − C_mm||² = R²  →  t² − 2t(d·C) + |C|² − R² = 0
+    b    = float(d @ C_mm)
+    disc = b * b - float(C_mm @ C_mm) + R_eye_mm * R_eye_mm
+    if disc < 0:
+        # Ray misses sphere (extreme eccentricity / occlusion) → caller uses fallback
+        return None
 
-    # Camera coordinates → head-local coordinates
-    gaze_cam   = np.array([dx, dy, dz], dtype=np.float64)
-    gaze_cam  /= np.linalg.norm(gaze_cam)
+    t = b - math.sqrt(disc)   # smaller root = front (iris-side) surface
+    if t <= 0:
+        return None
+
+    iris_3d_mm = t * d        # iris position in camera space (mm)
+
+    # ── Gaze direction ────────────────────────────────────────────────────
+    gaze_cam = iris_3d_mm - C_mm
+    g_norm   = np.linalg.norm(gaze_cam)
+    if g_norm < 1e-9:
+        return None
+    gaze_cam /= g_norm
+
+    # Head-local gaze: R_head.T removes the head-rotation contribution
     gaze_local = R_head.T @ gaze_cam
 
-    # Local angles (assuming head Z points IN, gaze_local Z should point OUT i.e. negative)
     yaw_deg   = math.degrees(math.atan2(gaze_local[0], -gaze_local[2]))
     pitch_deg = math.degrees(math.atan2(
         gaze_local[1], math.sqrt(gaze_local[0]**2 + gaze_local[2]**2)))
 
     return yaw_deg, pitch_deg, gaze_cam, {
-        'model': 'S', 'C_eye': C_eye.copy(), 'R_eye': R_eye,
-        'dx': dx, 'dy': dy, 'dz': dz,
-        'gaze_cam': gaze_cam.copy(), 'gaze_local': gaze_local.copy(),
-        'yaw': yaw_deg, 'pitch': pitch_deg,
+        'model':       'S3D',
+        'C_eye':       C_mm.copy(),       # kept for field-name compatibility (now in mm)
+        'C_eye_mm':    C_mm.copy(),       # explicit mm field for process() extraction
+        'R_eye':       R_eye_mm,
+        'iris_3d_mm':  iris_3d_mm.copy(),
+        'gaze_cam':    gaze_cam.copy(),
+        'gaze_local':  gaze_local.copy(),
+        'yaw':         yaw_deg,
+        'pitch':       pitch_deg,
     }
 
 
@@ -615,6 +653,7 @@ class GazeEstimatorV8:
 
         # Head pose
         R_head, tvec = self._estimate_head_pose(all_pts, self.mp_w, self.mp_h)
+        Z_mm = float(tvec[2])   # head depth (mm) — needed by 3-D sphere model below
         head_yaw   = float(np.degrees(np.arctan2( R_head[0,2], R_head[2,2])))
         head_pitch = float(np.degrees(np.arctan2(-R_head[1,2],
                                        np.sqrt(R_head[0,2]**2+R_head[2,2]**2))))
@@ -674,8 +713,10 @@ class GazeEstimatorV8:
         sock_r_3d = self._project_z_to_face_plane(
             all_pts[R_SOCKET_IDX].astype(np.float64), centroid, z_axis_fp)
 
-        sphere_l = iris_sphere_gaze(l_cx, l_cy, sock_l_3d, l_r, R_head)
-        sphere_r = iris_sphere_gaze(r_cx, r_cy, sock_r_3d, r_r, R_head)
+        sphere_l = iris_sphere_gaze(l_cx, l_cy, sock_l_3d, l_r, R_head,
+                                    Z_mm, self.mp_w, self.mp_h)
+        sphere_r = iris_sphere_gaze(r_cx, r_cy, sock_r_3d, r_r, R_head,
+                                    Z_mm, self.mp_w, self.mp_h)
 
         # Arcsin fallback (when iris falls outside the sphere)
         def arcsin_fallback(iris_x, c_outer_x, c_inner_x, iris_y, top_y, bot_y):
@@ -822,9 +863,10 @@ class GazeEstimatorV8:
                 Z_mm,
             ], dtype=np.float64)
 
-        # Eye centres from sphere model (in pixel space → mm)
-        C_eye_l_mm = _px_to_mm(sdbg_l['C_eye'][:2]) if 'C_eye' in sdbg_l else _px_to_mm(l_mp)
-        C_eye_r_mm = _px_to_mm(sdbg_r['C_eye'][:2]) if 'C_eye' in sdbg_r else _px_to_mm(r_mp)
+        # Eye centres: sphere model now returns C_eye_mm directly in camera-space mm.
+        # Fallback to _px_to_mm only when arcsin_fallback was used (no C_eye_mm key).
+        C_eye_l_mm = sdbg_l.get('C_eye_mm', _px_to_mm(l_mp))
+        C_eye_r_mm = sdbg_r.get('C_eye_mm', _px_to_mm(r_mp))
 
         # ── Gaze direction: proper 3-D rotation composition via R_head ──
         #
