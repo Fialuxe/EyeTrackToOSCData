@@ -61,7 +61,7 @@ OUTLIER_MAD_K = 2.5   # drop calibration rays with residual > median + K*MAD
 
 # ── Iris Detection ────────────────────────────────────────────────────
 IRIS_DEV_WARN_RATIO            = 2.2
-IRIS_DEV_MAX_RATIO             = 5.0
+IRIS_DEV_MAX_RATIO             = 7.0
 STARBURST_RAYS                 = 36
 STARBURST_BLUR_KERNEL          = 3
 STARBURST_IGNORE_VERTICAL_RAYS = False
@@ -122,6 +122,12 @@ CURSOR_CALIB_WAIT_SECS      = 0.4
 CURSOR_CALIB_CAPTURE_SECS   = 1.5
 CURSOR_CALIB_FLASH_SECS     = 0.35
 CURSOR_CALIB_MIN_FRAMES     = 12
+
+# Quality gate: reject sessions where eyes barely moved (head tracking instead).
+# Eye-relative pitch span < 10° means the iris barely moved across the 9 targets,
+# which causes the screen solver to receive near-parallel rays → predictions fail.
+CALIB_MIN_PITCH_SPAN_DEG    = 10.0
+CALIB_MIN_YAW_SPAN_DEG      = 12.0
 
 # ── OSC Output ────────────────────────────────────────────────────────
 OSC_IP   = "127.0.0.1"

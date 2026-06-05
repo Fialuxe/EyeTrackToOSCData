@@ -276,10 +276,11 @@ def detect_iris_center_morpho(gray, eye_outer, eye_inner, eye_top, eye_bot,
     starburst_rmax = max(starburst_rmin + 4, int(eye_w_px * 0.28))
     r_min_px = max(starburst_rmin, 2)
     r_max_px = min(starburst_rmax, min(rw, rh)//2)
-    # Run starburst from the MP estimate (stable anchor) rather than the
-    # morphological centroid, which can wander on noisy frames.
+    # Run starburst from the morphological centroid (seed), not the MediaPipe
+    # estimate — anchoring from MP would make the Kasa fit just rediscover MP's
+    # own output, defeating the purpose of independent geometric iris detection.
     iris_r_px, boundary_pts = _starburst_iris_radius(
-        roi, mp_cx_roi, mp_cy_roi, r_min_px, r_max_px, block_top_frac=block_top_frac)
+        roi, seed_x, seed_y, r_min_px, r_max_px, block_top_frac=block_top_frac)
 
     # Circle fit on starburst boundary → geometric iris centre independent of MP.
     fit = _fit_circle_kasa(boundary_pts)

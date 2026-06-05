@@ -197,6 +197,14 @@ def _capture_target(est, cam, W: int, H: int, win_name: str,
     start = time.time()
     samples = []
 
+    # iris-to-socket offset histories — used to show live eye-movement quality.
+    # Offset = iris_cy_img - sock_py, where sock_py is the y-pixel of the eye
+    # socket centre computed from the 3D eye origin.
+    # focal_px assumes 70° horizontal FOV (same as estimate.py).
+    _focal_px = W / (2.0 * math.tan(math.radians(35.0)))
+    _offset_l: list[float] = []
+    _offset_r: list[float] = []
+
     phase = "move"
     phase_start = start
 
@@ -233,6 +241,15 @@ def _capture_target(est, cam, W: int, H: int, win_name: str,
                     "sp_pitch_l": dbg.sphere_pitch_l,
                     "sp_pitch_r": dbg.sphere_pitch_r,
                 })
+                # Track iris-to-socket offset for live quality indicator
+                _cy_img = H / 2.0
+                for _C, _icy, _hist in [
+                    (dbg.C_eye_l_mm, dbg.iris_cy_l, _offset_l),
+                    (dbg.C_eye_r_mm, dbg.iris_cy_r, _offset_r),
+                ]:
+                    if _C is not None and _C[2] > 0 and _icy is not None:
+                        _sock_py = _cy_img + _C[1] * _focal_px / _C[2]
+                        _hist.append(float(_icy) - _sock_py)
             if elapsed > capture_secs and len(samples) >= min_frames:
                 phase = "flash"; phase_start = now
                 color = (0, 255, 0)
@@ -247,6 +264,24 @@ def _capture_target(est, cam, W: int, H: int, win_name: str,
         prog = f"{len(samples)}/{min_frames}"
         cv2.putText(canvas, prog, (tgt_x + 25, tgt_y + 10),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.5, (180, 180, 180), 1)
+
+        # Live iris-to-socket offset indicator (only during active capture).
+        # Shows how many pixels the iris has moved relative to the socket — a
+        # near-zero range means the user is tracking with head movement, not eyes.
+        if phase == "capture":
+            cv2.putText(canvas, "Keep head STILL — move only eyes",
+                        (W//2 - 200, H - 90),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.55, (160, 160, 160), 1)
+            for _lbl, _hist, _yp in [("L", _offset_l, H-60), ("R", _offset_r, H-35)]:
+                if _hist:
+                    _cur   = _hist[-1]
+                    _range = max(_hist) - min(_hist) if len(_hist) > 1 else 0.0
+                    _clr   = (0, 220, 60) if _range >= 3.0 else (0, 200, 220)
+                    cv2.putText(canvas,
+                                f"Eye {_lbl}: {_cur:+.1f}px  range={_range:.1f}px",
+                                (20, _yp),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, _clr, 1)
+
         cv2.imshow(win_name, canvas)
         if cv2.waitKey(1) & 0xFF == ord('q'):
             return None
@@ -326,6 +361,67 @@ def run_calibration(est, cam, W: int, H: int,
         print(f"  tx={tx:.2f},ty={ty:.2f}:  {yaw_m:>7.2f}°  {pitch_m:>7.2f}°  Z={z_mean:.0f}mm  "
               f"  icy={icy_l:>6.1f}  mcy={mcy_l:>6.1f}  sp={spitch_l:>7.2f}°")
     print()
+
+    # ── Calibration quality gate ──────────────────────────────────────────
+    # Compute eye-relative pitch span from sp_pitch_l (sphere-model angle).
+    # When the user moves their head instead of their eyes, head pose
+    # compensates for the iris movement → sp_pitch barely changes across
+    # targets → screen solver gets near-parallel rays → output collapses.
+    by_target_sp: dict = {}
+    for s in all_samples_raw:
+        key = (s["tx"], s["ty"])
+        v = s.get("sp_pitch_l")
+        if v is not None and not math.isnan(float(v)):
+            by_target_sp.setdefault(key, []).append(float(v))
+
+    target_mean_pitches = [float(np.mean(v)) for v in by_target_sp.values() if v]
+    pitch_span = (max(target_mean_pitches) - min(target_mean_pitches)
+                  if len(target_mean_pitches) >= 2 else 0.0)
+
+    # Horizontal span from camera-space yaw (more tolerant — head movement counts here)
+    by_target_yaw: dict = {}
+    for k, (ttx, tty) in enumerate(all_targets_frac):
+        key = (ttx, tty)
+        d = all_optical_rays[k]
+        by_target_yaw.setdefault(key, []).append(
+            math.degrees(math.atan2(d[0], -d[2])))
+
+    target_mean_yaws = [float(np.mean(v)) for v in by_target_yaw.values()]
+    yaw_span = (max(target_mean_yaws) - min(target_mean_yaws)
+                if len(target_mean_yaws) >= 2 else 0.0)
+
+    min_pitch_span = getattr(config, 'CALIB_MIN_PITCH_SPAN_DEG', 10.0)
+    min_yaw_span   = getattr(config, 'CALIB_MIN_YAW_SPAN_DEG',   12.0)
+    print(f"[Calib Quality] Eye pitch span: {pitch_span:.1f}°  (need ≥{min_pitch_span}°)")
+    print(f"[Calib Quality] Yaw span:       {yaw_span:.1f}°  (need ≥{min_yaw_span}°)")
+
+    if pitch_span < min_pitch_span or yaw_span < min_yaw_span:
+        warn = np.zeros((H, W, 3), np.uint8)
+        warn[:] = (30, 0, 0)
+        bad_pitch = pitch_span < min_pitch_span
+        bad_yaw   = yaw_span   < min_yaw_span
+        msgs = [
+            "Calibration quality too low — please redo.",
+            "",
+            f"Eye pitch span : {pitch_span:.1f}°  (need >= {min_pitch_span:.0f}°)"
+            + ("  <<<" if bad_pitch else ""),
+            f"Yaw span       : {yaw_span:.1f}°  (need >= {min_yaw_span:.0f}°)"
+            + ("  <<<" if bad_yaw else ""),
+            "",
+            "KEEP YOUR HEAD STILL.",
+            "Move only your EYES to follow the dot.",
+            "",
+            "Press any key to exit and recalibrate.",
+        ]
+        y0 = max(40, H // 2 - len(msgs) * 22)
+        for i, msg in enumerate(msgs):
+            clr = (80, 80, 255) if msg.endswith("<<<") else (180, 200, 255)
+            cv2.putText(warn, msg, (W//2 - 340, y0 + i*42),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.7, clr, 2)
+        cv2.imshow(win_name, warn)
+        cv2.waitKey(0)
+        cv2.destroyWindow(win_name)
+        return None
 
     _save_calib_jsonl(all_samples_raw, W, H)
 
