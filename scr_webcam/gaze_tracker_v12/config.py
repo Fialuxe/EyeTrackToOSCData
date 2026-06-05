@@ -126,8 +126,8 @@ CURSOR_CALIB_MIN_FRAMES     = 12
 # Quality gate: reject sessions where eyes barely moved (head tracking instead).
 # Eye-relative pitch span < 10° means the iris barely moved across the 9 targets,
 # which causes the screen solver to receive near-parallel rays → predictions fail.
-CALIB_MIN_PITCH_SPAN_DEG    = 10.0
-CALIB_MIN_YAW_SPAN_DEG      = 12.0
+CALIB_MIN_PITCH_SPAN_DEG    =  8.0
+CALIB_MIN_YAW_SPAN_DEG      =  4.0
 
 # ── OSC Output ────────────────────────────────────────────────────────
 OSC_IP   = "127.0.0.1"
@@ -135,6 +135,21 @@ OSC_PORT = 9000
 
 # ── Camera Calibration ────────────────────────────────────────────────
 CAMERA_CALIB_PATH = None
+
+# ── Physical Screen Model ─────────────────────────────────────────────
+# Set SCREEN_DIAGONAL_INCH to your monitor's diagonal to enable purely
+# geometric screen placement (no affine solver or ray-plane fit needed).
+# Camera is assumed at top-center of the screen.
+#
+# Example for a 27" 16:9 monitor with built-in webcam:
+#   SCREEN_DIAGONAL_INCH = 27.0
+#   CAMERA_BEZEL_MM      = 15.0   # camera-to-top-of-active-area (mm)
+#   CAMERA_DEPTH_MM      = 8.0    # camera sensor protrudes in front of screen plane
+SCREEN_DIAGONAL_INCH = None    # None = use calibration-based solver (old behaviour)
+SCREEN_ASPECT_W      = 16      # aspect ratio width component
+SCREEN_ASPECT_H      = 9       # aspect ratio height component
+CAMERA_BEZEL_MM      = 15.0    # vertical dist camera → top screen edge (mm)
+CAMERA_DEPTH_MM      = 8.0     # how far camera is in front of screen surface (mm)
 
 # ── Solver selection ──────────────────────────────────────────────────
 # True  → use direct linear solver (screen_solver.py) — recommended

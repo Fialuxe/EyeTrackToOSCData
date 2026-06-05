@@ -52,18 +52,19 @@ import math
 try:
     from . import config
     from .screen import ScreenPlane, AffineGazeMapper
-    from .geometry import GazeRay
+    from .geometry import GazeRay, screen_plane_from_physical
     from .screen_solver import solve as direct_solve
 except ImportError:
     import config
     from screen import ScreenPlane, AffineGazeMapper
-    from geometry import GazeRay
+    from geometry import GazeRay, screen_plane_from_physical
     from screen_solver import solve as direct_solve
 
 
 # ── Calibration JSONL export (for eval_gaze.py LOO evaluation) ───────
 
-def _save_calib_jsonl(all_samples_raw: list, screen_w: int, screen_h: int) -> None:
+def _save_calib_jsonl(all_samples_raw: list, screen_w: int, screen_h: int,
+                      kappa_yaw: float = None, kappa_pitch: float = None) -> None:
     """Write a compact JSONL file that eval_gaze.py can use for LOO evaluation.
 
     Format: one JSON object per frame containing ray directions and target
@@ -84,6 +85,9 @@ def _save_calib_jsonl(all_samples_raw: list, screen_w: int, screen_h: int) -> No
             "screen_h": screen_h,
             "_ts": _time.time(),
         }
+        if kappa_yaw is not None:
+            session_rec["kappa_yaw_deg"]   = kappa_yaw
+            session_rec["kappa_pitch_deg"] = kappa_pitch
         f.write(json.dumps(session_rec) + "\n")
 
         # Build a mapping from (tx, ty) fraction to a stable corner index
@@ -107,10 +111,17 @@ def _save_calib_jsonl(all_samples_raw: list, screen_w: int, screen_h: int) -> No
                 "ray_r_dir": r_ray.direction.tolist() if r_ray is not None else None,
                 "ray_l_origin": l_ray.origin.tolist() if l_ray is not None else None,
                 "ray_r_origin": r_ray.origin.tolist() if r_ray is not None else None,
+                "sp_yaw_l":   s.get("sp_yaw_l"),
                 "sp_pitch_l": s.get("sp_pitch_l"),
+                "sp_yaw_r":   s.get("sp_yaw_r"),
                 "sp_pitch_r": s.get("sp_pitch_r"),
+                "iris_cx_l": s.get("iris_cx_l"),
                 "iris_cy_l": s.get("iris_cy_l"),
+                "iris_cx_r": s.get("iris_cx_r"),
                 "iris_cy_r": s.get("iris_cy_r"),
+                "C_eye_l_mm": s["C_eye_l_mm"].tolist() if s.get("C_eye_l_mm") is not None else None,
+                "C_eye_r_mm": s["C_eye_r_mm"].tolist() if s.get("C_eye_r_mm") is not None else None,
+                "R_head": s["R_head"].tolist() if s.get("R_head") is not None else None,
                 "_ts": _time.time(),
             }
             f.write(json.dumps(rec) + "\n")
@@ -234,12 +245,19 @@ def _capture_target(est, cam, W: int, H: int, win_name: str,
                     "right": gr.right,
                     "tx":    tx_frac,
                     "ty":    ty_frac,
+                    "iris_cx_l": dbg.iris_cx_l,
                     "iris_cy_l": dbg.iris_cy_l,
+                    "iris_cx_r": dbg.iris_cx_r,
                     "iris_cy_r": dbg.iris_cy_r,
                     "mp_cy_l": dbg.iris_dbg_l.get("mp_iris_cy", float("nan")),
                     "mp_cy_r": dbg.iris_dbg_r.get("mp_iris_cy", float("nan")),
+                    "sp_yaw_l":   dbg.sphere_yaw_l,
                     "sp_pitch_l": dbg.sphere_pitch_l,
+                    "sp_yaw_r":   dbg.sphere_yaw_r,
                     "sp_pitch_r": dbg.sphere_pitch_r,
+                    "C_eye_l_mm": dbg.C_eye_l_mm.copy() if dbg.C_eye_l_mm is not None else None,
+                    "C_eye_r_mm": dbg.C_eye_r_mm.copy() if dbg.C_eye_r_mm is not None else None,
+                    "R_head":     dbg.R_head.copy()     if dbg.R_head     is not None else None,
                 })
                 # Track iris-to-socket offset for live quality indicator
                 _cy_img = H / 2.0
@@ -287,6 +305,118 @@ def _capture_target(est, cam, W: int, H: int, win_name: str,
             return None
 
     return samples if len(samples) >= min_frames else None
+
+
+# ── Kappa estimation from fixation data ──────────────────────────────
+
+def _estimate_kappa(all_samples_raw: list,
+                    P_TL: np.ndarray, e_x: np.ndarray, e_y: np.ndarray,
+                    kappa_clip_deg: float = 15.0) -> tuple:
+    """Estimate personal kappa (optical→visual axis offset) from calibration samples.
+
+    For each sample we know:
+      - The fixation target location in 3-D camera space (from physical screen geometry)
+      - The sphere-model head-local angles (sp_yaw_l, sp_pitch_l)
+      - The eye centre (C_eye_l_mm) and head rotation (R_head)
+
+    kappa_yaw   = true_yaw_local   − sphere_yaw_l   (averaged over all samples)
+    kappa_pitch = true_pitch_local − sphere_pitch_l
+
+    Returns (kappa_yaw_deg, kappa_pitch_deg).  Falls back to (0, 0) if no valid samples.
+    """
+    kappas_yaw:   list[float] = []
+    kappas_pitch: list[float] = []
+
+    # Per-target accumulators for diagnostics
+    by_target_ky:  dict = {}
+    by_target_kp:  dict = {}
+    by_eye_ky:     dict = {'L': [], 'R': []}
+    by_eye_kp:     dict = {'L': [], 'R': []}
+
+    for s in all_samples_raw:
+        tx = s['tx']; ty = s['ty']
+        target_3d = P_TL + tx * e_x + ty * e_y
+        tkey = (round(tx, 3), round(ty, 3))
+
+        for eye_tag, c_key, yaw_key, pitch_key in [
+            ('L', 'C_eye_l_mm', 'sp_yaw_l',   'sp_pitch_l'),
+            ('R', 'C_eye_r_mm', 'sp_yaw_r',   'sp_pitch_r'),
+        ]:
+            C_eye   = s.get(c_key)
+            sp_yaw  = s.get(yaw_key)
+            sp_pitch= s.get(pitch_key)
+            R_head  = s.get('R_head')
+
+            if C_eye is None or R_head is None:
+                continue
+            if sp_yaw is None or math.isnan(float(sp_yaw)):
+                continue
+            if sp_pitch is None or math.isnan(float(sp_pitch)):
+                continue
+
+            true_gaze_cam = target_3d - C_eye
+            norm = float(np.linalg.norm(true_gaze_cam))
+            if norm < 1e-9:
+                continue
+            true_gaze_cam = true_gaze_cam / norm
+
+            true_gaze_local = R_head.T @ true_gaze_cam
+            true_yaw   = math.degrees(math.atan2(
+                float(true_gaze_local[0]), float(-true_gaze_local[2])))
+            true_pitch = math.degrees(math.atan2(
+                float(true_gaze_local[1]),
+                math.sqrt(float(true_gaze_local[0])**2 + float(true_gaze_local[2])**2)))
+
+            ky = true_yaw   - float(sp_yaw)
+            kp = true_pitch - float(sp_pitch)
+
+            if abs(ky) > kappa_clip_deg or abs(kp) > kappa_clip_deg:
+                continue
+
+            kappas_yaw.append(ky)
+            kappas_pitch.append(kp)
+            by_target_ky.setdefault(tkey, []).append(ky)
+            by_target_kp.setdefault(tkey, []).append(kp)
+            by_eye_ky[eye_tag].append(ky)
+            by_eye_kp[eye_tag].append(kp)
+
+    n = len(kappas_yaw)
+    if n == 0:
+        print("[Kappa] WARNING: no valid samples — using kappa=(0,0)")
+        return 0.0, 0.0
+
+    kappa_yaw   = float(np.median(kappas_yaw))
+    kappa_pitch = float(np.median(kappas_pitch))
+    std_yaw     = float(np.std(kappas_yaw))
+    std_pitch   = float(np.std(kappas_pitch))
+
+    print(f"\n[Kappa] Estimated from {n} samples:")
+    print(f"  kappa_yaw   = {kappa_yaw:+.2f} deg  (std={std_yaw:.2f})")
+    print(f"  kappa_pitch = {kappa_pitch:+.2f} deg  (std={std_pitch:.2f})")
+
+    if std_yaw > 5.0:
+        print(f"  WARNING: kappa_yaw std={std_yaw:.1f} deg > 5 deg — "
+              f"sphere model may not be tracking horizontal eye movement")
+    if std_pitch > 5.0:
+        print(f"  WARNING: kappa_pitch std={std_pitch:.1f} deg > 5 deg — "
+              f"sphere model may not be tracking vertical eye movement")
+
+    # Per-eye comparison
+    for tag in ('L', 'R'):
+        ky_e = by_eye_ky[tag]; kp_e = by_eye_kp[tag]
+        if ky_e:
+            print(f"  Eye {tag}: kappa_yaw={np.median(ky_e):+.2f}  "
+                  f"kappa_pitch={np.median(kp_e):+.2f}  (n={len(ky_e)})")
+
+    # Per-target summary (detect systematic trend = sphere not following eye)
+    print(f"  Per-target kappa_yaw  (should be ~constant):")
+    for tkey in sorted(by_target_ky):
+        vals = by_target_ky[tkey]
+        print(f"    tx={tkey[0]:.2f},ty={tkey[1]:.2f}: "
+              f"{np.mean(vals):+.2f} ± {np.std(vals):.2f} deg")
+    print()
+
+    return kappa_yaw, kappa_pitch
 
 
 # ── Full 9-point calibration session ─────────────────────────────────
@@ -338,8 +468,8 @@ def run_calibration(est, cam, W: int, H: int,
 
     # ── Diagnostic: per-target mean gaze direction + iris positions ────
     print("\n[Calib Diag] Per-target mean camera-space yaw/pitch (deg):")
-    print(f"  {'Target':18s}  {'yaw':>7s}  {'pitch':>7s}  {'Z_mm':>7s}  "
-          f"{'iris_cy_L':>9s}  {'mp_cy_L':>7s}  {'sp_pitch_L':>10s}")
+    print(f"  {'Target':18s}  {'yaw':>7s}  {'pitch':>7s}  {'Z_mm':>7s}"
+          f"  {'icx_L':>6s}  {'icy_L':>6s}  {'sp_yaw_L':>9s}  {'sp_pit_L':>9s}")
     for tx, ty in sorted(set(map(tuple, all_targets_frac))):
         idxs = [k for k, (ttx, tty) in enumerate(all_targets_frac) if ttx==tx and tty==ty]
         dirs = np.array([all_optical_rays[k] for k in idxs])
@@ -353,13 +483,14 @@ def run_calibration(est, cam, W: int, H: int,
         # Iris-position diagnostics — match samples by target fraction
         all_s = [s for s in all_samples_raw if s["tx"] == tx and s["ty"] == ty]
         if all_s:
-            icy_l   = float(np.mean([s.get("iris_cy_l", float("nan")) for s in all_s]))
-            mcy_l   = float(np.nanmean([s.get("mp_cy_l", float("nan")) for s in all_s]))
+            icx_l    = float(np.mean([s.get("iris_cx_l", float("nan")) for s in all_s]))
+            icy_l    = float(np.mean([s.get("iris_cy_l", float("nan")) for s in all_s]))
+            syaw_l   = float(np.mean([s.get("sp_yaw_l",   float("nan")) for s in all_s]))
             spitch_l = float(np.mean([s.get("sp_pitch_l", float("nan")) for s in all_s]))
         else:
-            icy_l = mcy_l = spitch_l = float("nan")
-        print(f"  tx={tx:.2f},ty={ty:.2f}:  {yaw_m:>7.2f}°  {pitch_m:>7.2f}°  Z={z_mean:.0f}mm  "
-              f"  icy={icy_l:>6.1f}  mcy={mcy_l:>6.1f}  sp={spitch_l:>7.2f}°")
+            icx_l = icy_l = syaw_l = spitch_l = float("nan")
+        print(f"  tx={tx:.2f},ty={ty:.2f}:  {yaw_m:>7.2f}  {pitch_m:>7.2f}  Z={z_mean:.0f}"
+              f"  icx={icx_l:>5.1f}  icy={icy_l:>5.1f}  spy={syaw_l:>7.2f}  spp={spitch_l:>7.2f}")
     print()
 
     # ── Calibration quality gate ──────────────────────────────────────────
@@ -423,6 +554,31 @@ def run_calibration(est, cam, W: int, H: int,
         cv2.destroyWindow(win_name)
         return None
 
+    # ── Physical screen model: kappa-only calibration ─────────────────
+    diag_inch = getattr(config, 'SCREEN_DIAGONAL_INCH', None)
+    if diag_inch is not None:
+        P_TL_phys, e_x_phys, e_y_phys, W_mm_phys, H_mm_phys = screen_plane_from_physical(
+            diag_inch,
+            getattr(config, 'SCREEN_ASPECT_W', 16),
+            getattr(config, 'SCREEN_ASPECT_H', 9),
+            getattr(config, 'CAMERA_BEZEL_MM', 15.0),
+            getattr(config, 'CAMERA_DEPTH_MM', 8.0),
+        )
+        print(f"[Calibrate] Physical screen: {W_mm_phys:.0f}x{H_mm_phys:.0f} mm  "
+              f"({W_mm_phys/25.4:.1f}\"x{H_mm_phys/25.4:.1f}\")  "
+              f"diagonal={diag_inch}\"  bezel={config.CAMERA_BEZEL_MM} mm")
+        print(f"[Calibrate] P_TL=[{P_TL_phys[0]:.0f},{P_TL_phys[1]:.0f},{P_TL_phys[2]:.0f}]mm")
+
+        kappa_yaw_est, kappa_pitch_est = _estimate_kappa(
+            all_samples_raw, P_TL_phys, e_x_phys, e_y_phys)
+
+        _save_calib_jsonl(all_samples_raw, W, H, kappa_yaw_est, kappa_pitch_est)
+        est.set_kappa(kappa_yaw_est, kappa_pitch_est)
+        cv2.destroyWindow(win_name)
+        return ScreenPlane.from_direct_solve(P_TL_phys, e_x_phys, e_y_phys,
+                                              screen_w_px=W, screen_h_px=H)
+
+    # ── Legacy: calibration-based solver ──────────────────────────────
     _save_calib_jsonl(all_samples_raw, W, H)
 
     print(f"[Calibrate] Running direct solver on {len(targets_arr)} rays...")
@@ -464,6 +620,7 @@ def run_mini_recalibration(est, cam, W: int, H: int,
     all_ray_origins  = []
     all_optical_rays = []
     all_targets_frac = []
+    all_samples_raw  = []
 
     for tx, ty in mini_targets:
         samples = _capture_target(est, cam, W, H, win_name, tx, ty)
@@ -471,6 +628,7 @@ def run_mini_recalibration(est, cam, W: int, H: int,
             cv2.destroyWindow(win_name)
             return current_plane
         for s in samples:
+            all_samples_raw.append(s)
             for ray in [s["left"], s["right"]]:
                 all_ray_origins.append(ray.origin)
                 all_optical_rays.append(ray.direction)
@@ -480,9 +638,28 @@ def run_mini_recalibration(est, cam, W: int, H: int,
     optical_rays = np.array(all_optical_rays, dtype=np.float64)
     targets_arr  = np.array(all_targets_frac, dtype=np.float64)
 
+    # Physical screen mode: re-estimate kappa only, keep existing screen geometry
+    diag_inch = getattr(config, 'SCREEN_DIAGONAL_INCH', None)
+    if diag_inch is not None:
+        P_TL_phys, e_x_phys, e_y_phys, _, _ = screen_plane_from_physical(
+            diag_inch,
+            getattr(config, 'SCREEN_ASPECT_W', 16),
+            getattr(config, 'SCREEN_ASPECT_H', 9),
+            getattr(config, 'CAMERA_BEZEL_MM', 15.0),
+            getattr(config, 'CAMERA_DEPTH_MM', 8.0),
+        )
+        new_ky, new_kp = _estimate_kappa(all_samples_raw, P_TL_phys, e_x_phys, e_y_phys)
+        msg = (f"[MiniRecal] kappa_yaw={new_ky:+.2f} deg  "
+               f"kappa_pitch={new_kp:+.2f} deg")
+        if logger: logger.info(msg)
+        else: print(msg)
+        est.set_kappa(new_ky, new_kp)
+        cv2.destroyWindow(win_name)
+        return current_plane  # geometry unchanged
+
     dr = direct_solve(ray_origins, optical_rays, targets_arr)
     if dr.success:
-        msg = (f"[MiniRecal] Direct H={dr.H_mm:.0f}mm tilt={dr.tilt_deg:.1f}°"
+        msg = (f"[MiniRecal] Direct H={dr.H_mm:.0f}mm tilt={dr.tilt_deg:.1f} deg"
                f"  cond={dr.condition_number:.1e}")
         if logger:
             logger.info(msg)

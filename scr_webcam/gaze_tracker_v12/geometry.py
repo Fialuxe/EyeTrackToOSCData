@@ -9,9 +9,10 @@
 #   iris_sphere_gaze   : core eyeball sphere model.  Input: iris pixel (cx,cy)
 #                        + eye socket + head pose → Output: gaze direction
 #   apply_kappa        : rotate a gaze vector by the optical→visual axis offset
-#   build_screen5      : build screen corner vectors from SCKG 5-param result
-#   ray_to_screen_frac : ray-plane intersection → fractional (tx,ty) on screen
-#   fuse_depth         : inverse-variance fusion of 4 independent Z estimates
+#   build_screen5             : build screen corner vectors from SCKG 5-param result
+#   screen_plane_from_physical: build screen plane from physical specs (diagonal + bezel)
+#   ray_to_screen_frac        : ray-plane intersection → fractional (tx,ty) on screen
+#   fuse_depth                : inverse-variance fusion of 4 independent Z estimates
 #
 # coordinate_system:
 #   Camera at origin.  +X = right, +Y = down, +Z = toward user.
@@ -135,6 +136,32 @@ def build_screen5(p5: np.ndarray, dz_mm: float,
     e_y  = ey_dir * H_mm
     P_TL = -(dz_mm * n_dir + cx_frac * e_x + cy_frac * e_y)
     return P_TL, e_x, e_y, n_dir
+
+
+# ── Physical screen geometry ──────────────────────────────────────────
+
+def screen_plane_from_physical(diagonal_inch: float,
+                                aspect_w: float, aspect_h: float,
+                                bezel_mm: float,
+                                depth_mm: float) -> tuple:
+    """Compute screen plane vectors from physical screen specifications.
+
+    Camera is at origin [0,0,0] at the top-center of the screen.
+    Coord system: +X right, +Y down, +Z toward user.
+
+    Returns (P_TL, e_x, e_y, W_mm, H_mm):
+      P_TL : top-left corner of screen in camera space (mm)
+      e_x  : right-edge vector, |e_x| = W_mm
+      e_y  : down-edge vector,  |e_y| = H_mm
+    """
+    scale = diagonal_inch * 25.4 / math.sqrt(aspect_w ** 2 + aspect_h ** 2)
+    W_mm  = scale * aspect_w
+    H_mm  = scale * aspect_h
+
+    P_TL = np.array([-W_mm / 2.0, bezel_mm, -depth_mm], dtype=np.float64)
+    e_x  = np.array([W_mm, 0.0, 0.0], dtype=np.float64)
+    e_y  = np.array([0.0, H_mm, 0.0], dtype=np.float64)
+    return P_TL, e_x, e_y, W_mm, H_mm
 
 
 # ── Ray-plane intersection ────────────────────────────────────────────

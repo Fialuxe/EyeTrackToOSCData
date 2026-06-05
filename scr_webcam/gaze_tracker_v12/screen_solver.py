@@ -157,9 +157,13 @@ def solve(ray_origins:  np.ndarray,
     scr_ctr_z = float((P_TL + 0.5 * e_x + 0.5 * e_y)[2])
     ok  = (cond < 1e8) and (H_mm > 50.0) and (W_mm > 50.0) and (scr_ctr_z < 0.0)
 
+    scr_ctr = P_TL + 0.5 * e_x + 0.5 * e_y
     print(f"[DirectSolver] N={N}  "
           f"H={H_mm:.0f}mm ({H_mm/25.4:.1f}\")  W={W_mm:.0f}mm  "
-          f"tilt={tilt_deg:.1f}°  cond={cond:.1e}  rms={rms:.4f}")
+          f"tilt={tilt_deg:.1f} deg  cond={cond:.1e}  rms={rms:.4f}")
+    print(f"[DirectSolver] screen_centre=[{scr_ctr[0]:.0f}, {scr_ctr[1]:.0f}, {scr_ctr[2]:.0f}]mm  "
+          f"P_TL=[{P_TL[0]:.0f}, {P_TL[1]:.0f}, {P_TL[2]:.0f}]mm  "
+          f"{'OK' if ok else 'FAIL ('+('W<50' if W_mm<=50 else 'H<50' if H_mm<=50 else 'scr_Z>=0' if scr_ctr_z>=0 else 'cond>1e8')+')'}")
 
     return DirectSolverResult(
         P_TL=P_TL, e_x=e_x, e_y=e_y,
