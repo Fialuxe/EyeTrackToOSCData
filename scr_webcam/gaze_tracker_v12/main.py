@@ -489,7 +489,7 @@ def main():
 
     # Apply command-line overrides to config
     if args.diagonal is not None:
-        config.SCREEN_DIAGONAL_INCHES = args.diagonal
+        config.SCREEN_DIAGONAL_INCH = args.diagonal
     dz_mm = args.dz_mm if args.dz_mm is not None else config.SCKG_DZ_MM
 
     cam_calib = load_calib(args.load_calib)

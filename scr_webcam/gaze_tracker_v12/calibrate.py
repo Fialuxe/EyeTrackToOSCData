@@ -419,6 +419,142 @@ def _estimate_kappa(all_samples_raw: list,
     return kappa_yaw, kappa_pitch
 
 
+# ── Interactive screen geometry setup ────────────────────────────────
+
+_ASPECT_PRESETS = [(16, 9), (16, 10), (21, 9), (4, 3), (3, 2)]
+_ASPECT_LABELS  = ["16:9 widescreen", "16:10 WUXGA", "21:9 ultrawide",
+                   "4:3 classic",     "3:2 surface" ]
+
+
+def run_screen_setup(cam, W: int, H: int, win_name: str) -> "tuple | None":
+    """Fullscreen interactive panel for setting physical monitor parameters.
+
+    Shows dimmed camera feed as background so the user can see themselves.
+    Arrow keys (or w/s) adjust the selected parameter; Tab/arrows cycle.
+
+    Returns (diag_inch, asp_w, asp_h, bezel_mm, depth_mm) or None if cancelled.
+    """
+    # Load defaults from config (user can override at runtime)
+    _d = getattr(config, 'SCREEN_DIAGONAL_INCH', None)
+    diag_inch = float(_d) if _d is not None else 24.0
+    bezel_mm  = float(getattr(config, 'CAMERA_BEZEL_MM', 15.0))
+    depth_mm  = float(getattr(config, 'CAMERA_DEPTH_MM',  8.0))
+    asp_w     = int(getattr(config, 'SCREEN_ASPECT_W',   16))
+    asp_h     = int(getattr(config, 'SCREEN_ASPECT_H',    9))
+
+    aspect_idx = 0
+    for i, (aw, ah) in enumerate(_ASPECT_PRESETS):
+        if aw == asp_w and ah == asp_h:
+            aspect_idx = i; break
+
+    param_idx = 0   # which row is selected
+    N_PARAMS   = 4
+
+    while True:
+        frame = cam.read()
+        if frame is None:
+            cv2.waitKey(10)
+            continue
+
+        # Dimmed camera feed as background
+        canvas = cv2.resize(frame, (W, H))
+        canvas = (canvas.astype(np.float32) * 0.35).astype(np.uint8)
+
+        # Compute screen size for current settings
+        a_w, a_h = _ASPECT_PRESETS[aspect_idx]
+        sc   = diag_inch * 25.4 / math.sqrt(a_w ** 2 + a_h ** 2)
+        Wm   = sc * a_w
+        Hm   = sc * a_h
+
+        # Panel geometry
+        PW, PH = 520, 360
+        px = (W - PW) // 2
+        py = (H - PH) // 2
+
+        # Panel background + border
+        cv2.rectangle(canvas, (px, py), (px + PW, py + PH), (18, 26, 18), -1)
+        cv2.rectangle(canvas, (px - 2, py - 2), (px + PW + 2, py + PH + 2),
+                      (80, 160, 80), 2)
+
+        # Title bar
+        cv2.rectangle(canvas, (px, py), (px + PW, py + 52), (30, 50, 30), -1)
+        cv2.putText(canvas, "MONITOR SETUP",
+                    (px + 148, py + 35),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.9, (160, 220, 160), 2)
+
+        param_names  = ["Diagonal", "Aspect ratio", "Bezel (camera to screen top)", "Depth (camera protrusion)"]
+        param_values = [
+            f"{diag_inch:.1f}\"",
+            f"{a_w}:{a_h}   ({_ASPECT_LABELS[aspect_idx]})",
+            f"{bezel_mm:.0f} mm",
+            f"{depth_mm:.0f} mm",
+        ]
+
+        for i in range(N_PARAMS):
+            y0 = py + 72 + i * 56
+            sel = (i == param_idx)
+            if sel:
+                cv2.rectangle(canvas, (px + 6, y0 - 22), (px + PW - 6, y0 + 24),
+                              (28, 48, 28), -1)
+                cv2.putText(canvas, ">", (px + 14, y0 + 6),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.65, (80, 220, 80), 2)
+            name_clr = (80, 220, 80) if sel else (110, 140, 110)
+            val_clr  = (200, 240, 200) if sel else (160, 180, 160)
+            cv2.putText(canvas, param_names[i],
+                        (px + 36, y0),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.58, name_clr, 1)
+            cv2.putText(canvas, param_values[i],
+                        (px + 264, y0),
+                        cv2.FONT_HERSHEY_SIMPLEX, 0.58, val_clr, 2 if sel else 1)
+
+        # Computed dimensions
+        sep_y = py + PH - 80
+        cv2.line(canvas, (px + 8, sep_y), (px + PW - 8, sep_y), (50, 80, 50), 1)
+        cv2.putText(canvas,
+                    f"Screen: {Wm:.0f} x {Hm:.0f} mm"
+                    f"  ({Wm / 25.4:.1f}\" x {Hm / 25.4:.1f}\")",
+                    (px + 28, sep_y + 28),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, (120, 190, 120), 1)
+
+        # Key hints
+        cv2.line(canvas, (px + 8, py + PH - 36), (px + PW - 8, py + PH - 36),
+                 (40, 60, 40), 1)
+        cv2.putText(canvas,
+                    "Up/Down (or W/S): adjust   Tab/Arrows: select   Enter: OK   Esc: cancel",
+                    (px + 12, py + PH - 14),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, (90, 120, 90), 1)
+
+        cv2.imshow(win_name, canvas)
+        key = cv2.waitKeyEx(30)
+        if key == -1:
+            continue
+
+        k = key & 0xFF
+
+        if k == 27:    # Esc — cancel calibration
+            return None
+        elif k == 13:  # Enter — confirm and proceed
+            return diag_inch, a_w, a_h, bezel_mm, depth_mm
+        elif k == 9 or key == 2555904:                     # Tab / Right arrow
+            param_idx = (param_idx + 1) % N_PARAMS
+        elif key == 2424832:                               # Left arrow
+            param_idx = (param_idx - 1) % N_PARAMS
+        elif key == 2490368 or k == ord('w'):              # Up arrow / w
+            if param_idx == 0:   diag_inch  = max(10.0, diag_inch  + 0.5)
+            elif param_idx == 1: aspect_idx = (aspect_idx + 1) % len(_ASPECT_PRESETS)
+            elif param_idx == 2: bezel_mm   = max(0.0,  bezel_mm   + 1.0)
+            elif param_idx == 3: depth_mm   = max(0.0,  depth_mm   + 1.0)
+        elif key == 2621440 or k == ord('s'):              # Down arrow / s
+            if param_idx == 0:   diag_inch  = max(10.0, diag_inch  - 0.5)
+            elif param_idx == 1: aspect_idx = (aspect_idx - 1) % len(_ASPECT_PRESETS)
+            elif param_idx == 2: bezel_mm   = max(0.0,  bezel_mm   - 1.0)
+            elif param_idx == 3: depth_mm   = max(0.0,  depth_mm   - 1.0)
+        elif k == ord('1'): param_idx = 0
+        elif k == ord('2'): param_idx = 1
+        elif k == ord('3'): param_idx = 2
+        elif k == ord('4'): param_idx = 3
+
+
 # ── Full 9-point calibration session ─────────────────────────────────
 
 def run_calibration(est, cam, W: int, H: int,
@@ -426,13 +562,27 @@ def run_calibration(est, cam, W: int, H: int,
                      dz_mm: "float | None" = None) -> "ScreenPlane | None":
     """Run 9-point cursor-follow calibration and return a fitted ScreenPlane.
 
-    Collects binocular ray pairs per target, then calls sckg.fit().
+    Phase 1: run_screen_setup() — user sets monitor specs interactively.
+    Phase 2: wait_for_face() — head pose settle.
+    Phase 3: 9-point data collection.
+    Phase 4: _estimate_kappa() from physical screen geometry.
 
     Returns ScreenPlane or None if calibration was aborted.
     """
     targets_frac = build_grid_fracs()
     cv2.namedWindow(win_name, cv2.WINDOW_NORMAL)
     cv2.setWindowProperty(win_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+
+    # ── Phase 1: interactive screen setup ─────────────────────────────
+    setup = run_screen_setup(cam, W, H, win_name)
+    if setup is None:
+        cv2.destroyWindow(win_name)
+        return None
+    diag_inch, asp_w, asp_h, bezel_mm, depth_mm = setup
+    P_TL_phys, e_x_phys, e_y_phys, W_mm_phys, H_mm_phys = screen_plane_from_physical(
+        diag_inch, asp_w, asp_h, bezel_mm, depth_mm)
+    print(f"[Calibrate] Screen: {W_mm_phys:.0f}x{H_mm_phys:.0f} mm  "
+          f"diagonal={diag_inch}\"  bezel={bezel_mm:.0f}mm  depth={depth_mm:.0f}mm")
 
     if not wait_for_face(est, cam, W, H, win_name):
         return None
@@ -554,45 +704,15 @@ def run_calibration(est, cam, W: int, H: int,
         cv2.destroyWindow(win_name)
         return None
 
-    # ── Physical screen model: kappa-only calibration ─────────────────
-    diag_inch = getattr(config, 'SCREEN_DIAGONAL_INCH', None)
-    if diag_inch is not None:
-        P_TL_phys, e_x_phys, e_y_phys, W_mm_phys, H_mm_phys = screen_plane_from_physical(
-            diag_inch,
-            getattr(config, 'SCREEN_ASPECT_W', 16),
-            getattr(config, 'SCREEN_ASPECT_H', 9),
-            getattr(config, 'CAMERA_BEZEL_MM', 15.0),
-            getattr(config, 'CAMERA_DEPTH_MM', 8.0),
-        )
-        print(f"[Calibrate] Physical screen: {W_mm_phys:.0f}x{H_mm_phys:.0f} mm  "
-              f"({W_mm_phys/25.4:.1f}\"x{H_mm_phys/25.4:.1f}\")  "
-              f"diagonal={diag_inch}\"  bezel={config.CAMERA_BEZEL_MM} mm")
-        print(f"[Calibrate] P_TL=[{P_TL_phys[0]:.0f},{P_TL_phys[1]:.0f},{P_TL_phys[2]:.0f}]mm")
+    # ── Phase 4: kappa estimation + build ScreenPlane ─────────────────
+    kappa_yaw_est, kappa_pitch_est = _estimate_kappa(
+        all_samples_raw, P_TL_phys, e_x_phys, e_y_phys)
 
-        kappa_yaw_est, kappa_pitch_est = _estimate_kappa(
-            all_samples_raw, P_TL_phys, e_x_phys, e_y_phys)
-
-        _save_calib_jsonl(all_samples_raw, W, H, kappa_yaw_est, kappa_pitch_est)
-        est.set_kappa(kappa_yaw_est, kappa_pitch_est)
-        cv2.destroyWindow(win_name)
-        return ScreenPlane.from_direct_solve(P_TL_phys, e_x_phys, e_y_phys,
-                                              screen_w_px=W, screen_h_px=H)
-
-    # ── Legacy: calibration-based solver ──────────────────────────────
-    _save_calib_jsonl(all_samples_raw, W, H)
-
-    print(f"[Calibrate] Running direct solver on {len(targets_arr)} rays...")
-    dr = direct_solve(ray_origins, optical_rays, targets_arr)
-    if dr.success:
-        cv2.destroyWindow(win_name)
-        return ScreenPlane.from_direct_solve(dr.P_TL, dr.e_x, dr.e_y,
-                                              screen_w_px=W, screen_h_px=H)
-    print("[Calibrate] Direct solver failed — using affine mapper (screen-in-front assumption)")
-
-    mapper = AffineGazeMapper.fit(optical_rays, targets_arr,
-                                   screen_w_px=W, screen_h_px=H)
+    _save_calib_jsonl(all_samples_raw, W, H, kappa_yaw_est, kappa_pitch_est)
+    est.set_kappa(kappa_yaw_est, kappa_pitch_est)
     cv2.destroyWindow(win_name)
-    return mapper
+    return ScreenPlane.from_direct_solve(P_TL_phys, e_x_phys, e_y_phys,
+                                          screen_w_px=W, screen_h_px=H)
 
 
 # ── Mini-recalibration (3-point, warm start) ──────────────────────────
@@ -638,25 +758,19 @@ def run_mini_recalibration(est, cam, W: int, H: int,
     optical_rays = np.array(all_optical_rays, dtype=np.float64)
     targets_arr  = np.array(all_targets_frac, dtype=np.float64)
 
-    # Physical screen mode: re-estimate kappa only, keep existing screen geometry
-    diag_inch = getattr(config, 'SCREEN_DIAGONAL_INCH', None)
-    if diag_inch is not None:
-        P_TL_phys, e_x_phys, e_y_phys, _, _ = screen_plane_from_physical(
-            diag_inch,
-            getattr(config, 'SCREEN_ASPECT_W', 16),
-            getattr(config, 'SCREEN_ASPECT_H', 9),
-            getattr(config, 'CAMERA_BEZEL_MM', 15.0),
-            getattr(config, 'CAMERA_DEPTH_MM', 8.0),
-        )
-        new_ky, new_kp = _estimate_kappa(all_samples_raw, P_TL_phys, e_x_phys, e_y_phys)
-        msg = (f"[MiniRecal] kappa_yaw={new_ky:+.2f} deg  "
-               f"kappa_pitch={new_kp:+.2f} deg")
-        if logger: logger.info(msg)
-        else: print(msg)
-        est.set_kappa(new_ky, new_kp)
-        cv2.destroyWindow(win_name)
-        return current_plane  # geometry unchanged
+    # Re-estimate kappa using the existing screen plane geometry.
+    # current_plane already holds P_TL / e_x / e_y from the original calibration.
+    new_ky, new_kp = _estimate_kappa(
+        all_samples_raw, current_plane.P_TL, current_plane.e_x, current_plane.e_y)
+    msg = (f"[MiniRecal] kappa_yaw={new_ky:+.2f} deg  "
+           f"kappa_pitch={new_kp:+.2f} deg")
+    if logger: logger.info(msg)
+    else: print(msg)
+    est.set_kappa(new_ky, new_kp)
+    cv2.destroyWindow(win_name)
+    return current_plane  # geometry unchanged
 
+    # (legacy direct-solver path — kept for reference only, not reached)
     dr = direct_solve(ray_origins, optical_rays, targets_arr)
     if dr.success:
         msg = (f"[MiniRecal] Direct H={dr.H_mm:.0f}mm tilt={dr.tilt_deg:.1f} deg"
