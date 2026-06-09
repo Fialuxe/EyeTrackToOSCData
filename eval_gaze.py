@@ -788,17 +788,28 @@ def run_mpii(args):
                  "  Expected annotation.txt files (original) or .label files (normalized)")
     print(f"[MPII] Detected layout: {layout}  at: {dataset_root}")
 
-    # Import the v12 estimator
+    version = getattr(args, "version", "v12")
     sys.path.insert(0, str(pathlib.Path(__file__).parent / "scr_webcam"))
-    try:
-        from gaze_tracker_v12.estimate import GazeEstimatorV12
-    except ImportError as e:
-        sys.exit(f"[MPII] Cannot import gaze_tracker_v12: {e}")
 
     img_w = args.width
     img_h = args.height
-    print(f"[MPII] Initialising GazeEstimatorV12 ({img_w}×{img_h})...")
-    estimator = GazeEstimatorV12(img_w, img_h)
+
+    if version == "v14":
+        try:
+            from gaze_tracker_v14.gaze import GazeEstimatorV14
+        except ImportError as e:
+            sys.exit(f"[MPII] Cannot import gaze_tracker_v14: {e}")
+        print(f"[MPII] Initialising GazeEstimatorV14 ({img_w}×{img_h})...")
+        estimator = GazeEstimatorV14(img_w, img_h)
+        _use_v14 = True
+    else:
+        try:
+            from gaze_tracker_v12.estimate import GazeEstimatorV12
+        except ImportError as e:
+            sys.exit(f"[MPII] Cannot import gaze_tracker_v12: {e}")
+        print(f"[MPII] Initialising GazeEstimatorV12 ({img_w}×{img_h})...")
+        estimator = GazeEstimatorV12(img_w, img_h)
+        _use_v14 = False
 
     iterator = (_iter_mpii_original(dataset_root)
                 if layout == "original" else
@@ -826,19 +837,22 @@ def run_mpii(args):
         if frame.shape[1] != img_w or frame.shape[0] != img_h:
             frame = cv2.resize(frame, (img_w, img_h))
 
-        feat, blink, dbg = estimator.process(frame)
-
-        if dbg is None or blink:
-            n_failed += 1
-            n_total  += 1
-            continue
-
-        # Use the fused gaze direction (average of left/right)
-        rays = dbg.gaze_rays
-        dirs = []
-        if rays is not None:
-            if rays.left  is not None: dirs.append(rays.left.direction)
-            if rays.right is not None: dirs.append(rays.right.direction)
+        if _use_v14:
+            gf = estimator.process(frame)
+            if gf is None or gf.is_blinking:
+                n_failed += 1; n_total += 1; continue
+            dirs = []
+            if gf.gaze_rays.left  is not None: dirs.append(gf.gaze_rays.left.direction)
+            if gf.gaze_rays.right is not None: dirs.append(gf.gaze_rays.right.direction)
+        else:
+            feat, blink, dbg = estimator.process(frame)
+            if dbg is None or blink:
+                n_failed += 1; n_total += 1; continue
+            rays = dbg.gaze_rays
+            dirs = []
+            if rays is not None:
+                if rays.left  is not None: dirs.append(rays.left.direction)
+                if rays.right is not None: dirs.append(rays.right.direction)
 
         if not dirs:
             n_failed += 1
@@ -906,7 +920,7 @@ def run_mpii(args):
         ax.axvline(6.0, color="orange", lw=1.5, linestyle="--",
                    label="SOTA baseline ~6°")
         ax.set_xlabel("Angular error (°)"); ax.set_ylabel("Count")
-        ax.set_title(f"MPIIGaze - GazeTracker v12 ({layout})")
+        ax.set_title(f"MPIIGaze - GazeTracker {version} ({layout})")
         ax.legend()
         fig.tight_layout()
         fig.savefig("mpii_eval.png", dpi=150)
@@ -921,15 +935,22 @@ def run_mpii(args):
 # =============================================================================
 
 def run_live(args):
-    """Interactive 9-point accuracy test: calibrate then show per-point errors."""
+    """Interactive 9-point accuracy test (v12) or 9-point validation after kappa
+    calibration (v14).  Shows per-point pixel and angular errors."""
     if not _HAS_CV2:
         sys.exit("[Live] OpenCV required")
 
+    version = getattr(args, "version", "v12")
     sys.path.insert(0, str(pathlib.Path(__file__).parent / "scr_webcam"))
+
+    if version == "v14":
+        _run_live_v14(args)
+        return
+
+    # ── v12 live eval ─────────────────────────────────────────────────
     try:
         from gaze_tracker_v12.estimate import GazeEstimatorV12
         from gaze_tracker_v12.calibrate import run_calibration, build_grid_targets, build_grid_fracs
-        from gaze_tracker_v12 import config as cfg
     except ImportError as e:
         sys.exit(f"[Live] Cannot import gaze_tracker_v12: {e}")
 
@@ -973,7 +994,6 @@ def run_live(args):
     print("-" * 34)
 
     for i, ((tx, ty), (px, py)) in enumerate(zip(targets_frac, targets_px)):
-        # Show target dot, collect frames
         start    = time.time()
         samples  = []
         capturing = False
@@ -989,7 +1009,7 @@ def run_live(args):
             cv2.circle(canvas, (px, py), 18, (0, 255, 255), -1)
             cv2.circle(canvas, (px, py), 6,  (0, 0, 0),    -1)
 
-            if now - start > 1.0:  # 1 s settle time
+            if now - start > 1.0:
                 capturing = True
             if capturing and feat is not None and not blink and dbg is not None:
                 rays = dbg.gaze_rays
@@ -999,8 +1019,7 @@ def run_live(args):
                                           weight_r=float(dbg.eye_quality_r))
                     if xy is not None:
                         samples.append(xy)
-                        cv2.circle(canvas, (int(xy[0]), int(xy[1])), 6,
-                                   (0, 200, 0), -1)
+                        cv2.circle(canvas, (int(xy[0]), int(xy[1])), 6, (0, 200, 0), -1)
 
             cv2.putText(canvas, f"Pt {i+1}/9  ({len(samples)} frames)",
                         (30, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (200, 200, 200), 2)
@@ -1016,6 +1035,130 @@ def run_live(args):
                     float(np.mean([s[1] for s in samples])))
             ep  = pixel_error(pred, (px, py))
             ed  = screen_px_to_angle(pred, (px, py))
+            errors_px.append(ep)
+            errors_deg.append(ed)
+            print(f"  ({tx:.2f},{ty:.2f}):  {ep:>7.1f} px  {ed:>5.2f}°")
+        else:
+            print(f"  ({tx:.2f},{ty:.2f}):  NO DATA")
+
+    cv2.destroyAllWindows()
+    cap.release()
+
+    if errors_px:
+        print("-" * 34)
+        print(f"  Mean : {np.mean(errors_px):.1f} px  {np.mean(errors_deg):.2f}°")
+        print(f"  P90  : {np.percentile(errors_px, 90):.1f} px  "
+              f"{np.percentile(errors_deg, 90):.2f}°")
+
+
+def _run_live_v14(args):
+    """Live 9-point validation for v14.
+
+    Requires screen and kappa to be already configured (~/.gaze_v14/).
+    Run 'python -m gaze_tracker_v14 --setup' and then
+    'python -m gaze_tracker_v14 --calibrate' before this.
+    """
+    try:
+        from gaze_tracker_v14.gaze      import GazeEstimatorV14
+        from gaze_tracker_v14.calibrate import build_screen
+    except ImportError as e:
+        sys.exit(f"[Live v14] Cannot import gaze_tracker_v14: {e}")
+
+    import tkinter as tk
+    try:
+        root = tk.Tk()
+        W, H = root.winfo_screenwidth(), root.winfo_screenheight()
+        root.destroy()
+    except Exception:
+        W, H = 1920, 1080
+
+    screen = build_screen(cam=None, W=W, H=H)
+    if screen is None:
+        sys.exit("[Live v14] No screen config — run: python -m gaze_tracker_v14 --setup")
+
+    cap = cv2.VideoCapture(args.cam)
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH,  args.width)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, args.height)
+    img_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    img_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    print(f"[Live v14] Camera {args.cam}  {img_w}×{img_h}  screen {W}×{H}")
+
+    estimator = GazeEstimatorV14(img_w, img_h)
+
+    # Load saved kappa
+    try:
+        from gaze_tracker_v14.calibrate import load_kappa
+        kappa = load_kappa()
+        if kappa:
+            estimator.set_kappa(*kappa)
+            print(f"[Live v14] Kappa loaded: yaw={kappa[0]:.2f}° pitch={kappa[1]:.2f}°")
+        else:
+            print("[Live v14] WARNING: no kappa file found — run --calibrate first")
+    except Exception:
+        pass
+
+    # 9-point grid
+    margin = 0.1
+    grid_frac = [(tx, ty)
+                 for ty in [margin, 0.5, 1.0 - margin]
+                 for tx in [margin, 0.5, 1.0 - margin]]
+    grid_px   = [(int(tx * W), int(ty * H)) for tx, ty in grid_frac]
+
+    CAPTURE_SECS = 2.0
+    MIN_FRAMES   = 15
+    errors_px    = []
+    errors_deg   = []
+
+    win = "GazeTracker v14 — Live Eval"
+    cv2.namedWindow(win, cv2.WND_PROP_FULLSCREEN)
+    cv2.setWindowProperty(win, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
+
+    print(f"\n{'Target':>12}  {'Err px':>8}  {'Err °':>6}")
+    print("-" * 34)
+
+    for i, ((tx, ty), (px, py)) in enumerate(zip(grid_frac, grid_px)):
+        start     = time.time()
+        samples   = []
+        capturing = False
+
+        while True:
+            ok, frame = cap.read()
+            if not ok:
+                continue
+            if frame.shape[1] != img_w or frame.shape[0] != img_h:
+                frame = cv2.resize(frame, (img_w, img_h))
+
+            gf  = estimator.process(frame)
+            now = time.time()
+
+            canvas = np.zeros((H, W, 3), np.uint8)
+            cv2.circle(canvas, (px, py), 18, (0, 255, 255), -1)
+            cv2.circle(canvas, (px, py),  6, (0,   0,   0), -1)
+
+            if now - start > 1.0:
+                capturing = True
+            if capturing and gf is not None and not gf.is_blinking:
+                xy = screen.fuse_rays(gf.gaze_rays.left, gf.gaze_rays.right,
+                                      weight_l=gf.eye_quality_l,
+                                      weight_r=gf.eye_quality_r)
+                if xy is not None:
+                    samples.append(xy)
+                    cv2.circle(canvas, (int(xy[0]), int(xy[1])), 6, (0, 200, 0), -1)
+
+            cv2.putText(canvas, f"Pt {i+1}/9  ({len(samples)} frames)",
+                        (30, 40), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (200, 200, 200), 2)
+            cv2.imshow(win, canvas)
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                cap.release(); cv2.destroyAllWindows(); return
+
+            if capturing and len(samples) >= MIN_FRAMES and now - start > CAPTURE_SECS:
+                break
+
+        if samples:
+            pred = (float(np.mean([s[0] for s in samples])),
+                    float(np.mean([s[1] for s in samples])))
+            ep  = pixel_error(pred, (px, py))
+            ed  = screen_px_to_angle(pred, (px, py), screen_w=W, screen_h=H)
             errors_px.append(ep)
             errors_deg.append(ed)
             print(f"  ({tx:.2f},{ty:.2f}):  {ep:>7.1f} px  {ed:>5.2f}°")
@@ -1075,8 +1218,11 @@ def run_loo_batch(args):
 
 def _build_parser():
     p = argparse.ArgumentParser(
-        description="GazeTracker v12 offline evaluator",
+        description="GazeTracker offline evaluator (v12 / v14)",
         formatter_class=argparse.RawTextHelpFormatter)
+
+    p.add_argument("--version", choices=["v12", "v14"], default="v12",
+                   help="Tracker version to evaluate (default: v12)")
 
     p.add_argument("--mode",
                    choices=["loo", "loo_batch", "mpii", "mpii_sphere_diagnostic", "live"],
