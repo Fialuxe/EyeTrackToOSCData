@@ -52,12 +52,12 @@ import math
 try:
     from . import config
     from .screen import ScreenPlane, AffineGazeMapper
-    from .geometry import GazeRay, screen_plane_from_physical
+    from .geometry import GazeRay, screen_plane_from_physical, ray_to_screen_frac
     from .screen_solver import solve as direct_solve
 except ImportError:
     import config
     from screen import ScreenPlane, AffineGazeMapper
-    from geometry import GazeRay, screen_plane_from_physical
+    from geometry import GazeRay, screen_plane_from_physical, ray_to_screen_frac
     from screen_solver import solve as direct_solve
 
 
@@ -426,10 +426,12 @@ _ASPECT_LABELS  = ["16:9 widescreen", "16:10 WUXGA", "21:9 ultrawide",
                    "4:3 classic",     "3:2 surface" ]
 
 
-def run_screen_setup(cam, W: int, H: int, win_name: str) -> "tuple | None":
+def run_screen_setup(cam, W: int, H: int, win_name: str, est=None) -> "tuple | None":
     """Fullscreen interactive panel for setting physical monitor parameters.
 
     Shows dimmed camera feed as background so the user can see themselves.
+    If est is provided, a live gaze dot is projected using the current screen
+    parameters so the user can verify placement before confirming.
     Arrow keys (or w/s) adjust the selected parameter; Tab/arrows cycle.
 
     Returns (diag_inch, asp_w, asp_h, bezel_mm, depth_mm) or None if cancelled.
@@ -524,6 +526,74 @@ def run_screen_setup(cam, W: int, H: int, win_name: str) -> "tuple | None":
                     (px + 12, py + PH - 14),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.38, (90, 120, 90), 1)
 
+        # Measurement hints (outside panel)
+        cv2.putText(canvas,
+                    "Bezel: camera lens -> top edge of active screen area (mm)",
+                    (px, py + PH + 22),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, (70, 110, 70), 1)
+        cv2.putText(canvas,
+                    "Depth: how far camera sticks out in front of screen surface (mm)",
+                    (px, py + PH + 40),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, (70, 110, 70), 1)
+
+        # Screen border: thin corner brackets show the active-area boundary.
+        # In fullscreen the window IS the screen, so these mark screen edges.
+        _br = 30  # bracket arm length px
+        for _bx, _by, _dxs, _dys in [
+            (0, 0,   [1, 0], [0, 1]),
+            (W-1, 0, [-1,0], [0, 1]),
+            (W-1, H-1, [-1,0], [0,-1]),
+            (0, H-1, [1, 0], [0,-1]),
+        ]:
+            cv2.line(canvas, (_bx, _by), (_bx + _dxs[0]*_br, _by + _dxs[1]*_br), (60,130,60), 2)
+            cv2.line(canvas, (_bx, _by), (_bx + _dys[0]*_br, _by + _dys[1]*_br), (60,130,60), 2)
+
+        # Live gaze preview: project current gaze onto screen and draw a dot.
+        # This lets the user verify that "looking at screen center" actually lands
+        # near the center dot, and adjust bezel/depth if not.
+        if est is not None:
+            _feat, _blink, _dbg = est.process(frame)
+            if _feat is not None and not _blink and _dbg is not None:
+                _P_TL, _e_x, _e_y, _Wm, _Hm = screen_plane_from_physical(
+                    diag_inch, a_w, a_h, bezel_mm, depth_mm)
+                _ex_n = _e_x / (_Wm + 1e-9)
+                _ey_n = _e_y / (_Hm + 1e-9)
+                _n_cur = np.cross(_ex_n, _ey_n)
+                _n_cur = _n_cur / (np.linalg.norm(_n_cur) + 1e-9)
+                _hits = []
+                for _ray in [_dbg.gaze_rays.left, _dbg.gaze_rays.right]:
+                    _frac = ray_to_screen_frac(
+                        _ray.origin, _ray.direction, _P_TL, _e_x, _e_y, _n_cur)
+                    if _frac is not None:
+                        _hits.append(_frac)
+                if _hits:
+                    _tx = sum(h[0] for h in _hits) / len(_hits)
+                    _ty = sum(h[1] for h in _hits) / len(_hits)
+                    _gx = int(np.clip(_tx * W, 0, W - 1))
+                    _gy = int(np.clip(_ty * H, 0, H - 1))
+                    _on_screen = 0.0 <= _tx <= 1.0 and 0.0 <= _ty <= 1.0
+                    _dot_clr = (0, 220, 255) if _on_screen else (0, 80, 200)
+                    cv2.circle(canvas, (_gx, _gy), 22, _dot_clr, 2)
+                    cv2.circle(canvas, (_gx, _gy), 5,  _dot_clr, -1)
+                    if _on_screen:
+                        _status = f"Gaze on screen  ({_tx:.2f}, {_ty:.2f})"
+                    elif _ty < 0:
+                        _status = "Gaze ABOVE screen — increase Bezel (row 3)"
+                    elif _ty > 1:
+                        _status = "Gaze BELOW screen — decrease Bezel (row 3)"
+                    else:
+                        _status = f"Gaze outside  tx={_tx:.2f} ty={_ty:.2f}"
+                    cv2.putText(canvas, _status, (20, H - 20),
+                                cv2.FONT_HERSHEY_SIMPLEX, 0.5, _dot_clr, 1)
+                else:
+                    cv2.putText(canvas, "Gaze ray missed screen plane",
+                                (20, H - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                                (60, 60, 180), 1)
+            else:
+                cv2.putText(canvas, "No face detected — look at camera",
+                            (20, H - 20), cv2.FONT_HERSHEY_SIMPLEX, 0.5,
+                            (80, 80, 80), 1)
+
         cv2.imshow(win_name, canvas)
         key = cv2.waitKeyEx(30)
         if key == -1:
@@ -574,7 +644,7 @@ def run_calibration(est, cam, W: int, H: int,
     cv2.setWindowProperty(win_name, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
 
     # ── Phase 1: interactive screen setup ─────────────────────────────
-    setup = run_screen_setup(cam, W, H, win_name)
+    setup = run_screen_setup(cam, W, H, win_name, est=est)
     if setup is None:
         cv2.destroyWindow(win_name)
         return None

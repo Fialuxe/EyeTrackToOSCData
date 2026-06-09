@@ -328,8 +328,12 @@ def detect_iris(gray: np.ndarray,
 
     dbg = {
         "roi":        roi.copy(),
+        "roi_x1":     x1,
+        "roi_y1":     y1,
         "boundary":   boundary_pts,
         "seed":       (x1 + seed_x, y1 + seed_y),
         "occl_ratio": occl_ratio,
+        "fit_type":   "ellipse" if use_ellipse else ("circle" if circle_ok else "seed"),
+        "fit_e":      fit_e if use_ellipse else None,
     }
     return iris_cx, iris_cy, iris_r, occl_ratio, dbg

@@ -228,7 +228,7 @@ def detect_iris_center_morpho(gray, eye_outer, eye_inner, eye_top, eye_bot,
     # iris, making the iris appear stationary in the ROI and killing vertical
     # sensitivity (observed: only ~9° pitch range vs expected ~37°).
     y_socket = (float(eye_outer[1]) + float(eye_inner[1])) / 2.0
-    eye_h_half = eye_w_px_x * 0.55  # generous ±55% of eye-width
+    eye_h_half = eye_w_px_x * 0.75  # ±75% of eye-width — large enough for downward gaze
     y1 = max(0, int(y_socket - eye_h_half))
     y2 = min(h_img, int(y_socket + eye_h_half))
 
@@ -295,12 +295,19 @@ def detect_iris_center_morpho(gray, eye_outer, eye_inner, eye_top, eye_bot,
         iris_cy_img = float(y1 + seed_y)
 
     mp_cx_img = float(mp_iris[0]); mp_cy_img = float(mp_iris[1])
-    dist = math.hypot(iris_cx_img-mp_cx_img, iris_cy_img-mp_cy_img)
-    if dist > iris_r_px * getattr(config, 'IRIS_DEV_WARN_RATIO', 2.2):
-        dev_max = iris_r_px * getattr(config, 'IRIS_DEV_MAX_RATIO', 5.0)
-        t = min(1.0, dist/(dev_max+1e-9))
-        iris_cx_img = (1-t)*iris_cx_img + t*mp_cx_img
-        iris_cy_img = (1-t)*iris_cy_img + t*mp_cy_img
+    # Axis-separated deviation guard.
+    # Horizontal: pull toward MP when X deviates (false-detection safety net).
+    # Vertical: only hard-clamp on extreme Y deviation — downward gaze legitimately
+    #   moves iris_cy far from MP, so a symmetric 2-D check kills vertical range.
+    _dev_warn = iris_r_px * getattr(config, 'IRIS_DEV_WARN_RATIO', 2.2)
+    _dev_max  = iris_r_px * getattr(config, 'IRIS_DEV_MAX_RATIO', 7.0)
+    dist_x = abs(iris_cx_img - mp_cx_img)
+    dist_y = abs(iris_cy_img - mp_cy_img)
+    if dist_x > _dev_warn:
+        t_x = min(1.0, dist_x / (_dev_max + 1e-9))
+        iris_cx_img = (1 - t_x) * iris_cx_img + t_x * mp_cx_img
+    if dist_y > _dev_max:          # extreme-only Y fallback
+        iris_cy_img = mp_cy_img
 
     dbg = {
         "roi": roi.copy(),

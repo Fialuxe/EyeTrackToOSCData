@@ -1,0 +1,189 @@
+╔══════════════════════════════════════════════════════════════════════════════════════════════╗
+║                         GazeTracker v12 — System Pipeline Diagram                          ║
+╚══════════════════════════════════════════════════════════════════════════════════════════════╝
+
+  ┌───────────┐
+  │  Webcam   │  BGR frame (1280×720 default)
+  └─────┬─────┘
+        │
+        ▼
+╔══════════════════════════════════════════════════════════════════════════════════════════════╗
+║                  PER-FRAME ESTIMATION  (GazeEstimatorV12.process())                        ║
+║                                                                                              ║
+║  ┌────────────────────────────────────────────────────────────────────────────────────────┐ ║
+║  │  [1] MediaPipe FaceMesh                                                                │ ║
+║  │      · 478 3D face landmarks (normalised x,y,z)                                       │ ║
+║  │      · 5-point iris rings: L [468–472]  R [473–477]                                   │ ║
+║  │      · Scaled to pixel space (mp_w × mp_h)                                            │ ║
+║  └───────────────────────┬────────────────────────────────────────────────────────────────┘ ║
+║                          │                                                                   ║
+║        ┌─────────────────┴──────────────────────────────────────────────┐                   ║
+║        │                                                                 │                   ║
+║  ┌─────▼──────────────┐      ┌─────────────────────────────────────────▼──────────────────┐ ║
+║  │  [2] Blink (EAR)   │      │  [3] Iris Detection  (per eye, bilateral)                  │ ║
+║  │                    │      │                                                              │ ║
+║  │  EAR = (top gap    │      │  ROI bounds: eye SOCKET corners (canthus) ← v12 fix        │ ║
+║  │   + bot gap)       │      │    y-range = socket_y ± 0.55 × eye_width                  │ ║
+║  │   / (2 × width)    │      │    (not eyelid landmarks — eyelids track the iris,         │ ║
+║  │                    │      │     which killed vertical sensitivity in v11)              │ ║
+║  │  Adaptive thresh:  │      │                                                              │ ║
+║  │  mean(EAR_hist)    │      │  a) Otsu threshold → erode (ellipse kernel)                │ ║
+║  │    × 0.75 ratio    │      │  b) Morphological centroid (NO Gaussian anchor) ← v12 fix  │ ║
+║  │                    │      │     (v11 Gaussian σ≈7px pulled cy within 1px of MP)        │ ║
+║  │  → blink gate      │      │  c) Starburst: 36 rays, including vertical ← v12 fix      │ ║
+║  │    (suppresses     │      │     (seed: MP estimate for stability)                      │ ║
+║  │     OSC output)    │      │     eyelid occlusion → block upper rays adaptively         │ ║
+║  └────────────────────┘      │  d) Kasa algebraic circle fit ← v12 new                   │ ║
+║                              │     lstsq on boundary pts → (cx, cy, r) geometric          │ ║
+║                              │     fallback to morpho centroid if fit invalid              │ ║
+║                              │  e) Proximity clamp: blend toward MP if dev > 5r           │ ║
+║                              │  f) EMA smoothing (α = 0.45) on (cx, cy, r)                │ ║
+║                              │  g) Eyelid occlusion bias correction ← v12                 │ ║
+║                              │     circle-segment geometry:                                │ ║
+║                              │     bias = 2R·sin³θ / (3(π−θ+sinθ cosθ))                  │ ║
+║                              │     → iris_cy corrected upward                             │ ║
+║                              │                                                              │ ║
+║                              │  Output: (iris_cx, iris_cy, iris_r)  per eye               │ ║
+║                              └────────────────────────┬─────────────────────────────────────┘ ║
+║                                                       │                                   ║
+║  ┌────────────────────────────────────────────────────▼──────────────────────────────────┐ ║
+║  │  [4] Head Pose  (SVD on 14-pt face-plane subset)                                      │ ║
+║  │                                                                                        │ ║
+║  │  R_head via SVD → x/y/z face axes → EMA-smoothed (α=0.4) → SO(3) re-orthogonalise   │ ║
+║  │                                                                                        │ ║
+║  │  Multi-source depth fusion ← v12                                                       │ ║
+║  │    Z_iod   = f × IOD_MM  / iod_px  × cos(yaw)          [IOD foreshortening corr.]    │ ║
+║  │    Z_face  = f × FACE_H  / face_h_px × cos(pitch)      [face-height corr.]           │ ║
+║  │    Z_iris  = f × R_IRIS  / iris_r_px                    [per-eye, if valid]           │ ║
+║  │    Z_mm = fuse_depth(Z_iod, Z_face, Z_iris_l, Z_iris_r, head_yaw)                    │ ║
+║  │                                                                                        │ ║
+║  │  Focal: calibrated K[0,0]  OR  f = w / (2·tan 35°)  [70° FOV fallback]              │ ║
+║  └──────────────────────────────────┬─────────────────────────────────────────────────────┘ ║
+║                                     │                                                    ║
+║  ┌──────────────────────────────────▼──────────────────────────────────────────────────┐ ║
+║  │  [5] Eyeball Sphere Model  (iris_sphere_gaze in geometry.py)                        │ ║
+║  │                                                                                      │ ║
+║  │  Eye centre C_eye (mm, camera space) ← projected Z-to-face-plane socket pts        │ ║
+║  │  Camera ray r(t) = [iris_px → focal_point] direction                                │ ║
+║  │  Intersect with eyeball sphere (centre=C_eye, radius=R_IRIS_MM=6 mm)               │ ║
+║  │  Corneal normal in head-local space → (sphere_yaw, sphere_pitch) per eye           │ ║
+║  │  Fallback: arcsin position normalised by eye-width/height                           │ ║
+║  └──────────────────────────────────┬──────────────────────────────────────────────────┘ ║
+║                                     │                                                    ║
+║  ┌──────────────────────────────────▼──────────────────────────────────────────────────┐ ║
+║  │  [6] One Euro Filter  (per-eye yaw / pitch)                                         │ ║
+║  │      mincutoff=1.2 Hz   beta=0.07   dcutoff=1.0 Hz                                 │ ║
+║  └──────────────────────────────────┬──────────────────────────────────────────────────┘ ║
+║                                     │                                                    ║
+║  ┌──────────────────────────────────▼──────────────────────────────────────────────────┐ ║
+║  │  [7] Iris Ellipse Foreshortening  (yaw refinement only)                             │ ║
+║  │                                                                                      │ ║
+║  │  Iris ring → head-local pts → apparent semi-axes rx, ry                            │ ║
+║  │  fore_yaw = acos( rx / R_IRIS_MM )   [pitch disabled: lid occlusion on ry]         │ ║
+║  │  yaw_blend = (1−0.30)×sphere_yaw + 0.30×fore_yaw                                  │ ║
+║  └──────────────────────────────────┬──────────────────────────────────────────────────┘ ║
+║                                     │                                                    ║
+║  ┌──────────────────────────────────▼──────────────────────────────────────────────────┐ ║
+║  │  [8] ATWGF Head-Eye Trust Fusion                                                    │ ║
+║  │                                                                                      │ ║
+║  │  eye_trust_h = clip(EAR_trust + 0.3, 0, 1)                                        │ ║
+║  │  eye_trust_v = clip(EAR_trust × (1 − block_top_frac), 0, 1)                       │ ║
+║  │                                                                                      │ ║
+║  │  fused_yaw   = head_yaw   + eye_trust_h × (gaze_yaw_abs   − head_yaw)             │ ║
+║  │  fused_pitch = head_pitch + eye_trust_v × (gaze_pitch_abs − head_pitch)           │ ║
+║  └──────────────────────────────────┬──────────────────────────────────────────────────┘ ║
+║                                     │                                                    ║
+║  ┌──────────────────────────────────▼──────────────────────────────────────────────────┐ ║
+║  │  [9] Kappa Correction  (anatomical optical → visual axis offset)                   │ ║
+║  │      Applied in head-local space (pose-invariant):                                  │ ║
+║  │      yaw_k   = yaw   + κ_yaw     pitch_k = pitch + κ_pitch                        │ ║
+║  └──────────────────────────────────┬──────────────────────────────────────────────────┘ ║
+║                                     │                                                    ║
+║  ┌──────────────────────────────────▼──────────────────────────────────────────────────┐ ║
+║  │  [10] GazeRays Assembly  (_make_gaze_dir)                                           │ ║
+║  │                                                                                      │ ║
+║  │  dir = R_head @ [sin(yaw)cos(pitch), sin(pitch), −cos(yaw)cos(pitch)]              │ ║
+║  │  Per-eye quality weight: w_e = iris_r_px / (f × R_IRIS / Z_mm)                    │ ║
+║  │                                                                                      │ ║
+║  │  Output: GazeRays { left: GazeRay(origin, dir),  right: GazeRay(origin, dir) }     │ ║
+║  └──────────────────────────────────────────────────────────────────────────────────────┘ ║
+╚══════════════════════════════════════════════════════════════════════════════════════════════╝
+                                          │
+                                          ▼
+╔══════════════════════════════════════════════════════════════════════════════════════════════╗
+║                          SCREEN MAPPER  (calibrated at startup)                             ║
+║                                                                                              ║
+║  ┌──────────────────────────────────────┐    ┌────────────────────────────────────────────┐ ║
+║  │  ScreenPlane  [primary]              │    │  AffineGazeMapper  [fallback]              │ ║
+║  │                                      │    │                                            │ ║
+║  │  Stores: P_TL, e_x, e_y (mm)         │    │  Stores: M  (3×2 matrix)                  │ ║
+║  │  fuse_rays(L, R, w_l, w_r):          │    │  fuse_rays(L, R, w_l, w_r):              │ ║
+║  │    ray–plane intersection            │    │    [yaw, pitch, 1] @ M → (tx, ty)        │ ║
+║  │    → fractional (tx,ty)              │    │    "screen in front of user" prior        │ ║
+║  │    → weighted binocular average      │    │    always succeeds (no 3D geometry)       │ ║
+║  └──────────────────────────────────────┘    └────────────────────────────────────────────┘ ║
+║                                                                                              ║
+║  (tx,ty) → One Euro Filter → (x_px, y_px) → normalised (x_norm, y_norm)                    ║
+╚══════════════════════════════════════════════════════════════════════════════════════════════╝
+                                          │
+                                          ▼
+╔══════════════════════════════════════════════════════════════════════════════════════════════╗
+║                                    OUTPUT                                                   ║
+║                                                                                              ║
+║  OSC  /gaze      [x_norm, y_norm]    screen-normalised gaze position                        ║
+║       /gaze/r    reliability          (1 − drift_score)                                     ║
+║       /head      [yaw, pitch, roll]  head pose (deg)                                        ║
+║       /blink     [0 or 1]            eye state                                              ║
+╚══════════════════════════════════════════════════════════════════════════════════════════════╝
+
+
+
+╔══════════════════════════════════════════════════════════════════════════════════════════════╗
+║                    CALIBRATION SUBSYSTEM  (run once at startup)                             ║
+║                                                                                              ║
+║  ┌────────────────────────────────────────────────────────────────────────────────────────┐ ║
+║  │  Face Stability Gate                                                                   │ ║
+║  │    · Hold still 2 s with face detected and eyes open                                   │ ║
+║  └────────────────────────────────┬───────────────────────────────────────────────────────┘ ║
+║                                   │                                                          ║
+║  ┌────────────────────────────────▼───────────────────────────────────────────────────────┐ ║
+║  │  9-Point 3×3 Grid Target Capture                                                       │ ║
+║  │    · Margin 5%;  order: TL→TC→TR→ML→MC→MR→BL→BC→BR                                   │ ║
+║  │    · Per-target: move(0.6s) → wait(0.5s) → capture(1.5s) → flash                     │ ║
+║  │    · Each frame: binocular GazeRay pair (L + R separately → 2N equations)             │ ║
+║  │    · Diagnostic: per-target mean yaw/pitch, Z_mm, iris_cy, sp_pitch printed           │ ║
+║  └────────────────────────────────┬───────────────────────────────────────────────────────┘ ║
+║                                   │                                                          ║
+║  ┌────────────────────────────────▼───────────────────────────────────────────────────────┐ ║
+║  │  JSONL Export  →  logs/calib_v12_TIMESTAMP.jsonl                                       │ ║
+║  │    · session_start + per-frame records (corner_idx, target_px, ray_{l,r}_{dir,origin}) │ ║
+║  │    · Consumed by eval_gaze.py --mode loo for LOO cross-validation                     │ ║
+║  └────────────────────────────────┬───────────────────────────────────────────────────────┘ ║
+║                                   │                                                          ║
+║  ┌────────────────────────────────▼───────────────────────────────────────────────────────┐ ║
+║  │  Solver Chain                                                                           │ ║
+║  │                                                                                         │ ║
+║  │  Direct Linear Solver (screen_solver.py)                 SUCCESS → ScreenPlane         │ ║
+║  │    3N×9 system; cross-product formulation                                              │ ║
+║  │    condition-number check; tilt sanity check (|tilt|<60°)                             │ ║
+║  │        │ FAIL                                                                           │ ║
+║  │        ▼                                                                                │ ║
+║  │  AffineGazeMapper.fit()                                  ALWAYS OK → AffineGazeMapper  │ ║
+║  │    lstsq  A=[yaw,pitch,1]  b=[tx,ty]                                                   │ ║
+║  │    RMS fit reported; no geometric prerequisites                                        │ ║
+║  └─────────────────────────────────────────────────────────────────────────────────────────┘ ║
+║                                                                                              ║
+║  Drift Monitoring (DriftMonitor)                                                             ║
+║    CALIBRATED ──(soft drift)──▶ CONVERGING  (suppress OSC for CONVERGE_WAIT_SECS)          ║
+║                                      │                                                       ║
+║                                (hard drift)                                                  ║
+║                                      ▼                                                       ║
+║                               RECAL: run_mini_recalibration()  ──▶ CALIBRATED               ║
+║                                      3-pt (TL, centre, BR)                                   ║
+║                                      solver chain same as above                              ║
+╚══════════════════════════════════════════════════════════════════════════════════════════════╝
+
+
+KEY:  ← v12 fix  = regression-fixed feature vs v11
+      ← v12 new  = newly introduced in v12
+      ← v12      = improved/extended in v12

@@ -794,7 +794,29 @@ def run_mpii(args):
     img_w = args.width
     img_h = args.height
 
-    if version == "v14":
+    if version == "v15":
+        try:
+            from gaze_tracker_v15 import config as cfg15
+            from gaze_tracker_v15.gaze import GazeEstimatorV15
+        except ImportError as e:
+            sys.exit(f"[MPII] Cannot import gaze_tracker_v15: {e}")
+        # Ablation: selectively disable components via config override
+        if getattr(args, "no_f1", False):
+            cfg15.ELLIPSE_UNPROJECT_ASPECT_MIN = 0.0   # always fall back to sphere
+        if getattr(args, "no_f3", False):
+            cfg15.CORNEAL_REFRACTION_ENABLED = False
+        if getattr(args, "no_f5", False):
+            cfg15.OCR_GAIN = 0.0
+        if getattr(args, "no_appearance", False):
+            cfg15.APPEARANCE_ENABLED = False
+        print(f"[MPII] Initialising GazeEstimatorV15 ({img_w}×{img_h}) "
+              f"F1={'off' if getattr(args,'no_f1',False) else 'on'}  "
+              f"F3={'off' if getattr(args,'no_f3',False) else 'on'}  "
+              f"F5={'off' if getattr(args,'no_f5',False) else 'on'}  "
+              f"CNN={'off' if getattr(args,'no_appearance',False) else 'auto'}...")
+        estimator = GazeEstimatorV15(img_w, img_h)
+        _use_v14 = True   # same GazeFrame interface as v14
+    elif version == "v14":
         try:
             from gaze_tracker_v14.gaze import GazeEstimatorV14
         except ImportError as e:
@@ -904,8 +926,16 @@ def run_mpii(args):
             errs = subjects_errors[s]
             print(f"    {s}: mean={np.mean(errs):.2f}°  n={len(errs)}")
 
-    # Save results
-    out_path = pathlib.Path(f"mpii_eval_{layout}.csv")
+    # Save results — include version and ablation flags in filename
+    ablation_tag = ""
+    if version == "v15":
+        parts = []
+        if getattr(args, "no_f1",         False): parts.append("no_f1")
+        if getattr(args, "no_f3",         False): parts.append("no_f3")
+        if getattr(args, "no_f5",         False): parts.append("no_f5")
+        if getattr(args, "no_appearance",  False): parts.append("no_cnn")
+        ablation_tag = ("_" + "_".join(parts)) if parts else "_full"
+    out_path = pathlib.Path(f"mpii_eval_{version}{ablation_tag}_{layout}.csv")
     with open(out_path, "w") as f:
         f.write("error_deg\n")
         for e in errors:
@@ -1218,11 +1248,21 @@ def run_loo_batch(args):
 
 def _build_parser():
     p = argparse.ArgumentParser(
-        description="GazeTracker offline evaluator (v12 / v14)",
+        description="GazeTracker offline evaluator (v12 / v14 / v15)",
         formatter_class=argparse.RawTextHelpFormatter)
 
-    p.add_argument("--version", choices=["v12", "v14"], default="v12",
+    p.add_argument("--version", choices=["v12", "v14", "v15"], default="v12",
                    help="Tracker version to evaluate (default: v12)")
+
+    # v15 ablation flags — disable individual F-features for ablation study
+    p.add_argument("--no_f1", action="store_true",
+                   help="[v15] Disable F1 iris ellipse 3D unprojection (use sphere-ray only)")
+    p.add_argument("--no_f3", action="store_true",
+                   help="[v15] Disable F3 corneal refraction correction")
+    p.add_argument("--no_f5", action="store_true",
+                   help="[v15] Disable F5 OCR-aware kappa (set OCR gain to 0)")
+    p.add_argument("--no_appearance", action="store_true",
+                   help="[v15] Disable F6 CNN appearance residual")
 
     p.add_argument("--mode",
                    choices=["loo", "loo_batch", "mpii", "mpii_sphere_diagnostic", "live"],

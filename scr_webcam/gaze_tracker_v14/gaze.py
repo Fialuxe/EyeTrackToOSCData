@@ -89,6 +89,7 @@ class GazeFrame:
     occl_ratio_l:   float = 0.0
     occl_ratio_r:   float = 0.0
     landmarks:      np.ndarray = field(default_factory=lambda: np.zeros((0, 2)))
+    Z_sources:      dict = field(default_factory=dict)
 
 
 class GazeEstimatorV14:
@@ -128,6 +129,8 @@ class GazeEstimatorV14:
         )
 
         self._last_lm: np.ndarray | None = None
+        self._dbg_l:   dict | None = None
+        self._dbg_r:   dict | None = None
 
     def set_kappa(self, kappa_yaw_l: float, kappa_pitch_l: float,
                   kappa_yaw_r: float, kappa_pitch_r: float,
@@ -202,8 +205,10 @@ class GazeEstimatorV14:
                 starburst_rmin=4, starburst_rmax=26,
             )
 
-        icx_l, icy_l, ir_l, occ_l, _ = _iris(_L_OUTER, _L_INNER, _L_TOP, _L_BOT, _L_IRIS)
-        icx_r, icy_r, ir_r, occ_r, _ = _iris(_R_OUTER, _R_INNER, _R_TOP, _R_BOT, _R_IRIS)
+        icx_l, icy_l, ir_l, occ_l, dbg_l = _iris(_L_OUTER, _L_INNER, _L_TOP, _L_BOT, _L_IRIS)
+        icx_r, icy_r, ir_r, occ_r, dbg_r = _iris(_R_OUTER, _R_INNER, _R_TOP, _R_BOT, _R_IRIS)
+        self._dbg_l = dbg_l
+        self._dbg_r = dbg_r
 
         eq_l = float(np.clip(1.0 - occ_l, 0.0, 1.0)) * (0.0 if is_blinking else 1.0)
         eq_r = float(np.clip(1.0 - occ_r, 0.0, 1.0)) * (0.0 if is_blinking else 1.0)
@@ -268,4 +273,5 @@ class GazeEstimatorV14:
             iris_cx_r=icx_r, iris_cy_r=icy_r, iris_r_r=ir_r,
             occl_ratio_l=occ_l, occl_ratio_r=occ_r,
             landmarks=lm,
+            Z_sources=pose["Z_sources"],
         )

@@ -138,6 +138,8 @@ def _parse_args():
     ap.add_argument("--calibrate", action="store_true",
                     help="Force new kappa calibration this session")
     ap.add_argument("--preview",   action="store_true")
+    ap.add_argument("--debug",     action="store_true",
+                    help="Verbose overlay: iris fits, head axes, depth sources, kappa")
     ap.add_argument("--osc_ip",    type=str,   default=config.OSC_IP)
     ap.add_argument("--osc_port",  type=int,   default=config.OSC_PORT)
     ap.add_argument("--osc_hz",    type=float, default=60.0)
@@ -147,6 +149,107 @@ def _parse_args():
     ap.add_argument("--load_calib", type=str,  default=None,
                     help="Path to .npz camera calibration file")
     return ap.parse_args()
+
+
+# ── Debug overlay ─────────────────────────────────────────────────────
+
+_FACE_PLANE_IDX = [10, 109, 338, 234, 454, 93, 323, 152, 176, 400, 168, 6, 21, 251]
+
+_FIT_COLORS = {
+    "ellipse": (0, 255, 80),    # green
+    "circle":  (0, 220, 255),   # yellow
+    "seed":    (60, 60, 255),   # red-ish
+}
+
+
+def _draw_debug_overlay(canvas: np.ndarray, gf, est, focal: float) -> None:
+    """Verbose diagnostic overlay drawn on top of --preview canvas."""
+    lm = gf.landmarks
+    h, w = canvas.shape[:2]
+
+    # ── 14 face-plane landmarks (used for PnP) ────────────────────────
+    for idx in _FACE_PLANE_IDX:
+        pt = (int(lm[idx][0]), int(lm[idx][1]))
+        cv2.circle(canvas, pt, 3, (255, 220, 0), -1)
+
+    # ── Per-eye iris fits ─────────────────────────────────────────────
+    for cx, cy, ir, dbg in [
+        (gf.iris_cx_l, gf.iris_cy_l, gf.iris_r_l, est._dbg_l),
+        (gf.iris_cx_r, gf.iris_cy_r, gf.iris_r_r, est._dbg_r),
+    ]:
+        if dbg is None:
+            continue
+        x1 = dbg.get("roi_x1", 0)
+        y1 = dbg.get("roi_y1", 0)
+        ft = dbg.get("fit_type", "seed")
+        col = _FIT_COLORS.get(ft, (200, 200, 200))
+
+        # Starburst boundary points
+        for bpt in dbg.get("boundary", []):
+            bx = int(x1 + bpt[0])
+            by = int(y1 + bpt[1])
+            if 0 <= bx < w and 0 <= by < h:
+                cv2.circle(canvas, (bx, by), 1, (160, 160, 255), -1)
+
+        # Iris circle / ellipse
+        icx, icy = int(cx), int(cy)
+        cv2.circle(canvas, (icx, icy), max(1, int(ir)), col, 2)
+        cv2.circle(canvas, (icx, icy), 3, col, -1)
+
+        # Ellipse contour when active
+        fe = dbg.get("fit_e")
+        if ft == "ellipse" and fe is not None:
+            ecx, ecy, ra, rb, ang = fe
+            cv2.ellipse(canvas,
+                        (int(x1 + ecx), int(y1 + ecy)),
+                        (max(1, int(ra)), max(1, int(rb))),
+                        ang, 0, 360, (0, 180, 80), 1)
+
+    # ── Head-pose axes from nose tip ──────────────────────────────────
+    # R_head columns = camera-space directions of head X/Y/Z axes.
+    # Project 40 mm axis: δpx = focal / Z * v_cam * 40
+    nose = lm[4]
+    nose_pt = (int(nose[0]), int(nose[1]))
+    Z = max(gf.Z_mm, 100.0)
+    scale = focal / Z * 40.0
+    for col_idx, col in [(0, (0, 0, 255)), (1, (0, 255, 0)), (2, (255, 80, 0))]:
+        v = gf.R_head[:, col_idx]
+        end = (int(nose_pt[0] + v[0] * scale),
+               int(nose_pt[1] - v[1] * scale))   # flip Y for screen
+        cv2.arrowedLine(canvas, nose_pt, end, col, 2, tipLength=0.25)
+
+    # ── Text panel ────────────────────────────────────────────────────
+    zs = gf.Z_sources
+    def _z(key):
+        v = zs.get(key)
+        return f"{v:.0f}" if v is not None else "—"
+
+    lines = [
+        f"Z  fused={gf.Z_mm:.0f}mm",
+        f"   iod={_z('iod')}  face={_z('face')}  nose={_z('nose')}",
+        f"   iris_l={_z('iris_l')}  iris_r={_z('iris_r')}",
+        f"Head  yaw={gf.head_yaw_deg:.1f}  pitch={gf.head_pitch_deg:.1f}  roll={gf.head_roll_deg:.1f}",
+        f"Q  L={gf.eye_quality_l:.2f}  R={gf.eye_quality_r:.2f}  blink={'Y' if gf.is_blinking else 'N'}",
+        f"Occl  L={gf.occl_ratio_l:.2f}  R={gf.occl_ratio_r:.2f}",
+        f"Iris  L r={gf.iris_r_l:.1f} [{est._dbg_l.get('fit_type','?') if est._dbg_l else '?'}]"
+        f"  R r={gf.iris_r_r:.1f} [{est._dbg_r.get('fit_type','?') if est._dbg_r else '?'}]",
+        f"Kappa  ky_L={est._ky_l:.2f}  kp_L={est._kp_l:.2f}",
+        f"       ky_R={est._ky_r:.2f}  kp_R={est._kp_r:.2f}",
+        f"r_eye={est._r_eye_mm:.1f}mm  focal={focal:.0f}px",
+    ]
+    bg_h = len(lines) * 18 + 8
+    cv2.rectangle(canvas, (0, 30), (340, 30 + bg_h), (0, 0, 0), -1)
+    for i, line in enumerate(lines):
+        cv2.putText(canvas, line, (6, 50 + i * 18),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.42, (220, 220, 220), 1, cv2.LINE_AA)
+
+    # ── Colour legend ─────────────────────────────────────────────────
+    legend = [("Ellipse", (0, 255, 80)), ("Circle", (0, 220, 255)), ("Seed", (60, 60, 255))]
+    for j, (label, col) in enumerate(legend):
+        lx, ly = w - 100, 10 + j * 18
+        cv2.circle(canvas, (lx, ly + 6), 5, col, -1)
+        cv2.putText(canvas, label, (lx + 12, ly + 10),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.38, col, 1, cv2.LINE_AA)
 
 
 # ── Tracking loop ─────────────────────────────────────────────────────
@@ -219,7 +322,7 @@ def _tracking_loop(est: GazeEstimatorV14, cam: AsyncCamera,
             else:
                 _drift_warn_n = 0
 
-        if args.preview:
+        if args.preview or args.debug:
             canvas = frame.copy()
             if gaze_valid:
                 gxi = int(np.clip(gx / W * args.width,  0, args.width  - 1))
@@ -227,9 +330,12 @@ def _tracking_loop(est: GazeEstimatorV14, cam: AsyncCamera,
                 cv2.circle(canvas, (gxi, gyi), 18, (0, 255, 0), -1)
                 cv2.circle(canvas, (gxi, gyi),  6, (0,   0, 0), -1)
             if gf is not None:
-                cv2.putText(canvas,
-                            f"Z={gf.Z_mm:.0f}mm  yaw={gf.head_yaw_deg:.1f}°",
-                            (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+                if not args.debug:
+                    cv2.putText(canvas,
+                                f"Z={gf.Z_mm:.0f}mm  yaw={gf.head_yaw_deg:.1f}°",
+                                (10, 30), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (200, 200, 200), 1)
+                else:
+                    _draw_debug_overlay(canvas, gf, est, est.focal_px)
             else:
                 cv2.putText(canvas, "No face", (10, 30),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.5, (80, 80, 255), 1)
