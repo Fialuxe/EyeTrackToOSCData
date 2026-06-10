@@ -95,6 +95,8 @@ class GazeFrame:
     iod_px:         float = 0.0
     gaze_method_l:  str = "sphere"   # "ellipse" | "sphere" | "none"
     gaze_method_r:  str = "sphere"
+    gaze_local_l:   np.ndarray | None = None  # head-local pre-kappa direction (for calibration)
+    gaze_local_r:   np.ndarray | None = None
 
 
 class GazeEstimatorV15:
@@ -263,6 +265,12 @@ class GazeEstimatorV15:
             sock_px = lm[socket_idx]
             sock_3d = np.column_stack([sock_px, np.zeros(len(sock_px))])
 
+            # Sanity check: iris radius should be < 45% of eye width.
+            # Larger values mean a blink or a bad RANSAC fit on the eyelid.
+            eye_w_px = float(np.linalg.norm(sock_px[0] - sock_px[1]))
+            if iris_r > eye_w_px * 0.45 or iris_r < 2.0:
+                return None, "none"
+
             # Always run sphere model to get C_mm
             sphere_result = iris_sphere_gaze(
                 iris_cx, iris_cy, sock_3d, iris_r,
@@ -270,7 +278,7 @@ class GazeEstimatorV15:
                 focal=focal, r_eye_mm=self._r_eye_mm,
             )
             if sphere_result is None:
-                return None, "none"
+                return None, "none", None
             _, _, gaze_cam_sphere, _, C_mm = sphere_result
 
             # F1: ellipse 3D unprojection (preferred when available)
@@ -342,18 +350,19 @@ class GazeEstimatorV15:
             gc_k = R_head @ gl_k
             gc_n = np.linalg.norm(gc_k)
             if gc_n < 1e-9:
-                return None, "none"
+                return None, "none", None
             gc_k /= gc_n
-            return GazeRay(origin=C_mm, direction=gc_k), method
+            return GazeRay(origin=C_mm, direction=gc_k), method, gl_s.copy()
 
         ray_l = ray_r = None
+        gl_l  = gl_r  = None
         method_l = method_r = "none"
         if not is_blinking and eq_l > 0.1:
-            ray_l, method_l = _compute_gaze_ray(
+            ray_l, method_l, gl_l = _compute_gaze_ray(
                 icx_l, icy_l, ir_l, ell_l,
                 _L_SOCKET, self._oef_l, self._ky_l, self._kp_l)
         if not is_blinking and eq_r > 0.1:
-            ray_r, method_r = _compute_gaze_ray(
+            ray_r, method_r, gl_r = _compute_gaze_ray(
                 icx_r, icy_r, ir_r, ell_r,
                 _R_SOCKET, self._oef_r, self._ky_r, self._kp_r)
 
@@ -375,4 +384,6 @@ class GazeEstimatorV15:
             iod_px=iod_px,
             gaze_method_l=method_l,
             gaze_method_r=method_r,
+            gaze_local_l=gl_l,
+            gaze_local_r=gl_r,
         )

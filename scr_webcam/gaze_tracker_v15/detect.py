@@ -254,8 +254,11 @@ def detect_iris(gray: np.ndarray,
     sum_W = float(np.sum(W_px))
     if sum_W > 1e-6:
         Y_idx, X_idx = np.indices((rh, rw))
-        seed_x = float(np.sum(X_idx * W_px) / sum_W)
-        seed_y = float(np.sum(Y_idx * W_px) / sum_W)
+        morph_x = float(np.sum(X_idx * W_px) / sum_W)
+        morph_y = float(np.sum(Y_idx * W_px) / sum_W)
+        # Blend morphological centroid with MediaPipe iris to reduce seed bias
+        seed_x = 0.6 * morph_x + 0.4 * mp_cx_roi
+        seed_y = 0.6 * morph_y + 0.4 * mp_cy_roi
     else:
         seed_x, seed_y = mp_cx_roi, mp_cy_roi
 
@@ -273,7 +276,18 @@ def detect_iris(gray: np.ndarray,
     r_min   = max(starburst_rmin, 2)
     r_max   = min(sb_rmax, min(rw, rh) // 2)
 
-    boundary_pts = _starburst(roi, seed_x, seed_y, r_min, r_max,
+    # Mask corneal specular reflections before starburst.
+    # Bright highlights pull boundary points inward on one side, biasing the circle centre.
+    specular_thresh = float(np.percentile(roi, 92))
+    specular_mask   = roi > max(specular_thresh, 200)
+    if specular_mask.sum() < rw * rh * 0.25:
+        roi_sb = roi.copy()
+        bg_val = int(np.median(roi[~specular_mask])) if (~specular_mask).any() else 128
+        roi_sb[specular_mask] = bg_val
+    else:
+        roi_sb = roi
+
+    boundary_pts = _starburst(roi_sb, seed_x, seed_y, r_min, r_max,
                                n_rays=config.STARBURST_RAYS,
                                grad_blur=config.STARBURST_BLUR_KERNEL,
                                block_top_frac=block_top)
@@ -290,7 +304,7 @@ def detect_iris(gray: np.ndarray,
     fit_c = _ransac_kasa(boundary_pts)
     circle_ok = (fit_c is not None
                  and 0 <= fit_c[0] < rw and 0 <= fit_c[1] < rh
-                 and r_min * 0.5 < fit_c[2] < rw * 0.5)
+                 and r_min * 0.5 < fit_c[2] < eye_w_px * 0.40)
 
     if use_ellipse:
         iris_cx = float(x1 + fit_e[0])

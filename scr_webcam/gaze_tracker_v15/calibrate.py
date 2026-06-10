@@ -252,7 +252,13 @@ def _estimate_params_joint(samples: list,
             )
             if res is None:
                 continue
-            _, _, _, gaze_local, C_mm = res
+            _, _, _, gaze_local_sphere, C_mm = res
+
+            # Use the stored pre-kappa gaze direction from the actual tracker
+            # (F1 ellipse when available, sphere fallback) to avoid the mismatch
+            # between calibration (sphere-only) and tracking (ellipse preferred).
+            gaze_local = s["gaze_local"] if s.get("gaze_local") is not None else gaze_local_sphere
+
             gl_k = apply_kappa(gaze_local, ky, kp)
             gc_k = s["R_head"] @ gl_k
             n = np.linalg.norm(gc_k)
@@ -386,32 +392,36 @@ def run_kappa_calibration(est, cam, screen: ScreenPlane,
             if gf.iod_px < 5.0:
                 continue
 
-            def _samp(iris_cx, iris_cy, iris_r, side):
+            def _samp(iris_cx, iris_cy, iris_r, side, gaze_local=None):
                 sock = est.get_socket_pts(side)
                 if sock is None:
                     return
                 sock_3d = np.column_stack([sock, np.zeros(len(sock))])
                 samples.append({
-                    "eye":       "L" if side == "left" else "R",
-                    "tx":        tx,
-                    "ty":        ty,
-                    "iris_cx":   iris_cx,
-                    "iris_cy":   iris_cy,
-                    "iris_r":    iris_r,
-                    "sock_3d":   sock_3d,
-                    "R_head":    gf.R_head.copy(),
-                    "Z_mm":      gf.Z_mm,
-                    "Z_sources": dict(gf.Z_sources),   # F4: individual depth contributions
-                    "yaw_deg":   gf.head_yaw_deg,       # F4: for cos_yaw recomputation
-                    "pitch_deg": gf.head_pitch_deg,     # F4: for fuse_depth pitch weight
-                    "iod_px":    max(gf.iod_px, 1.0),  # F4: IOD in pixels
-                    "img_w":     frame.shape[1],
-                    "img_h":     frame.shape[0],
-                    "focal":     est.focal_px,
+                    "eye":        "L" if side == "left" else "R",
+                    "tx":         tx,
+                    "ty":         ty,
+                    "iris_cx":    iris_cx,
+                    "iris_cy":    iris_cy,
+                    "iris_r":     iris_r,
+                    "sock_3d":    sock_3d,
+                    "R_head":     gf.R_head.copy(),
+                    "Z_mm":       gf.Z_mm,
+                    "Z_sources":  dict(gf.Z_sources),
+                    "yaw_deg":    gf.head_yaw_deg,
+                    "pitch_deg":  gf.head_pitch_deg,
+                    "iod_px":     max(gf.iod_px, 1.0),
+                    "img_w":      frame.shape[1],
+                    "img_h":      frame.shape[0],
+                    "focal":      est.focal_px,
+                    # Pre-kappa head-local gaze direction from the actual tracker method
+                    # (F1 ellipse or sphere fallback). Using this avoids sphere/ellipse
+                    # mismatch that drives kappa_pitch to its bound.
+                    "gaze_local": gaze_local.copy() if gaze_local is not None else None,
                 })
 
-            _samp(gf.iris_cx_l, gf.iris_cy_l, gf.iris_r_l, "left")
-            _samp(gf.iris_cx_r, gf.iris_cy_r, gf.iris_r_r, "right")
+            _samp(gf.iris_cx_l, gf.iris_cy_l, gf.iris_r_l, "left",  gf.gaze_local_l)
+            _samp(gf.iris_cx_r, gf.iris_cy_r, gf.iris_r_r, "right", gf.gaze_local_r)
             n_frames += 1
 
         all_samp.extend(samples)

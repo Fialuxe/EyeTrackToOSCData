@@ -47,7 +47,7 @@ APPEARANCE_CROP_SIZE = 48     # normalized eye crop size (px)
 OUTLIER_MAD_K = 2.5
 
 # ── Iris detection ────────────────────────────────────────────────────
-STARBURST_RAYS                 = 36
+STARBURST_RAYS                 = 64
 STARBURST_BLUR_KERNEL          = 3
 STARBURST_IGNORE_VERTICAL_RAYS = False   # keep vertical — critical for pitch
 EYELID_DROOP_THRESHOLD         = 0.30
@@ -58,7 +58,7 @@ EYELID_OCCL_RATIO_MIN  = 0.15
 EYELID_CORRECTION_GAIN = 0.6
 
 # RANSAC circle fit
-RANSAC_ITERATIONS   = 20
+RANSAC_ITERATIONS   = 60
 RANSAC_INLIER_RATIO = 0.15
 
 # Iris deviation guard
@@ -77,7 +77,7 @@ OEF_DCUTOFF_HZ   = 1.0
 
 # ── One Euro Filter — screen coordinates ──────────────────────────────
 OEF_SCREEN_MINCUTOFF = 1.5
-OEF_SCREEN_BETA      = 0.007
+OEF_SCREEN_BETA      = 0.02
 OEF_SCREEN_DCUTOFF   = 1.0
 
 # ── OSC output ────────────────────────────────────────────────────────

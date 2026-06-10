@@ -48,10 +48,11 @@ except ImportError:
 # ── Async camera ──────────────────────────────────────────────────────
 
 class AsyncCamera:
-    def __init__(self, src=0, width=1280, height=720):
+    def __init__(self, src=0, width=1280, height=720, flip_code=None):
         self.cap = cv2.VideoCapture(src)
         self.cap.set(cv2.CAP_PROP_FRAME_WIDTH,  width)
         self.cap.set(cv2.CAP_PROP_FRAME_HEIGHT, height)
+        self.flip_code = flip_code   # None=no flip, 1=H-flip, 0=V-flip, -1=both
         self.q       = queue.Queue(maxsize=1)
         self.running = True
         self._error  = None
@@ -67,6 +68,8 @@ class AsyncCamera:
                 self._error = str(e); break
             if not ok:
                 self._error = "cap.read() returned False"; break
+            if self.flip_code is not None:
+                frame = cv2.flip(frame, self.flip_code)
             try:
                 self.q.put_nowait(frame)
             except queue.Full:
@@ -148,6 +151,8 @@ def _parse_args():
     ap.add_argument("--height",    type=int,   default=720)
     ap.add_argument("--load_calib", type=str,  default=None,
                     help="Path to .npz camera calibration file")
+    ap.add_argument("--flip",      choices=["h", "v", "hv"], default=None,
+                    help="Flip camera: h=horizontal, v=vertical, hv=both (180°)")
     return ap.parse_args()
 
 
@@ -160,6 +165,18 @@ _FIT_COLORS = {
     "circle":  (0, 220, 255),   # yellow
     "seed":    (60, 60, 255),   # red-ish
 }
+
+
+def _raw_angles(gf) -> str:
+    """Return pre-kappa pitch/yaw string for debug overlay."""
+    import math
+    def _ang(gl):
+        if gl is None:
+            return "—"
+        yaw   = math.degrees(math.atan2(gl[0], -gl[2]))
+        pitch = math.degrees(math.atan2(gl[1], math.sqrt(gl[0]**2 + gl[2]**2)))
+        return f"y={yaw:+.1f} p={pitch:+.1f}"
+    return f"  RawL:{_ang(gf.gaze_local_l)}  RawR:{_ang(gf.gaze_local_r)}"
 
 
 def _draw_debug_overlay(canvas: np.ndarray, gf, est, focal: float) -> None:
@@ -234,6 +251,7 @@ def _draw_debug_overlay(canvas: np.ndarray, gf, est, focal: float) -> None:
         f"Iris  L r={gf.iris_r_l:.1f} [{est._dbg_l.get('fit_type','?') if est._dbg_l else '?'}]"
         f"  R r={gf.iris_r_r:.1f} [{est._dbg_r.get('fit_type','?') if est._dbg_r else '?'}]",
         f"Gaze  L={gf.gaze_method_l}  R={gf.gaze_method_r}",
+        _raw_angles(gf),
         f"Kappa  ky_L={est._ky_l:.2f}  kp_L={est._kp_l:.2f}",
         f"       ky_R={est._ky_r:.2f}  kp_R={est._kp_r:.2f}",
         f"r_eye={est._r_eye_mm:.1f}mm  iod={est._iod_mm:.1f}mm  focal={focal:.0f}px",
@@ -369,7 +387,9 @@ def main():
     args  = _parse_args()
     W, H  = _screen_size()
 
-    cam = AsyncCamera(src=args.cam, width=args.width, height=args.height)
+    flip_code = {"h": 1, "v": 0, "hv": -1}.get(args.flip)
+    cam = AsyncCamera(src=args.cam, width=args.width, height=args.height,
+                      flip_code=flip_code)
 
     if args.camera_calibrate:
         run_checkerboard_calib_interactive(cam, args.width, args.height)
