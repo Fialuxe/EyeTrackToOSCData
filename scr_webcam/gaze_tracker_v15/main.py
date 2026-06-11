@@ -34,14 +34,14 @@ try:
     from .gaze         import GazeEstimatorV15
     from .screen       import ScreenPlane
     from .calibrate    import build_screen, load_kappa, run_kappa_calibration, run_screen_setup
-    from .filter       import OneEuroFilter2D
+    from .filter       import SaccadeGatedFilter2D
     from .camera_calib import load_calib, run_checkerboard_calib_interactive
 except ImportError:
     import config
     from gaze         import GazeEstimatorV15
     from screen       import ScreenPlane
     from calibrate    import build_screen, load_kappa, run_kappa_calibration, run_screen_setup
-    from filter       import OneEuroFilter2D
+    from filter       import SaccadeGatedFilter2D
     from camera_calib import load_calib, run_checkerboard_calib_interactive
 
 
@@ -276,17 +276,27 @@ def _draw_debug_overlay(canvas: np.ndarray, gf, est, focal: float) -> None:
 def _tracking_loop(est: GazeEstimatorV15, cam: AsyncCamera,
                    screen: ScreenPlane, osc: OSCSender,
                    W: int, H: int, args):
-    oef_screen = OneEuroFilter2D(
+    diag_px = math.hypot(W, H)
+    # F8 (v16): saccade-gated One Euro — velocity thresholds scale with the
+    # screen diagonal so config values stay resolution-independent.
+    oef_screen = SaccadeGatedFilter2D(
         freq=60.0,
-        mincutoff=config.OEF_SCREEN_MINCUTOFF,
+        fix_mincutoff=config.OEF_SCREEN_MINCUTOFF,
+        sac_mincutoff=config.SACCADE_MINCUTOFF_HZ,
         beta=config.OEF_SCREEN_BETA,
         dcutoff=config.OEF_SCREEN_DCUTOFF,
+        vel_on=config.SACCADE_VEL_ON_FRAC * diag_px,
+        vel_off=config.SACCADE_VEL_OFF_FRAC * diag_px,
     )
     last_x, last_y = W / 2.0, H / 2.0
-    MAX_JUMP  = math.hypot(W, H) * 0.15
+    MAX_JUMP  = diag_px * 0.15
     osc_dt    = 1.0 / args.osc_hz if args.osc_hz > 0 else 0.0
     last_osc  = 0.0
     frame_n   = 0
+    # v16 blink hold: freeze gaze output during a blink and shortly after
+    # reopen, while the iris detection re-stabilises.
+    hold_until  = 0.0
+    was_holding = False
 
     # Drift detection (Phase 2c): 3-second rolling gaze variance
     _gaze_hist     = deque(maxlen=180)
@@ -305,33 +315,50 @@ def _tracking_loop(est: GazeEstimatorV15, cam: AsyncCamera,
 
         gx, gy     = last_x, last_y
         gaze_valid = False
+        holding    = False
+        conf       = 0.0
 
         if gf is not None:
             if gf.is_blinking:
                 osc.send_blink()
+                hold_until = now + config.BLINK_REOPEN_SUPPRESS_MS / 1000.0
             osc.send_head(gf.head_yaw_deg, gf.head_pitch_deg, gf.head_roll_deg)
 
-            xy = screen.fuse_rays(gf.gaze_rays.left, gf.gaze_rays.right,
-                                   weight_l=gf.eye_quality_l,
-                                   weight_r=gf.eye_quality_r)
-            if xy is not None:
-                gx_raw, gy_raw = xy
-                if abs(gx_raw / W - 0.5) < 1.5 and abs(gy_raw / H - 0.5) < 1.5:
-                    jump = math.hypot(gx_raw - last_x, gy_raw - last_y)
-                    if jump > MAX_JUMP and frame_n > 10:
-                        gx_raw = last_x + (gx_raw - last_x) * 0.3
-                        gy_raw = last_y + (gy_raw - last_y) * 0.3
-                    gx, gy = oef_screen(gx_raw, gy_raw, t=now)
-                    last_x, last_y = gx, gy
-                    gaze_valid = True
+            holding = gf.is_blinking or now < hold_until
+            if holding:
+                # Blink hold: keep the last gaze; don't feed the filter the
+                # garbage iris positions produced while the lid moves.
+                was_holding = True
+            else:
+                if was_holding:
+                    # The raw gaze may have moved during the hold — drop the
+                    # stale velocity so the beta term doesn't pass the jump.
+                    oef_screen.reset_derivative()
+                    was_holding = False
+
+                xy = screen.fuse_rays(gf.gaze_rays.left, gf.gaze_rays.right,
+                                       weight_l=gf.eye_quality_l,
+                                       weight_r=gf.eye_quality_r)
+                if xy is not None:
+                    gx_raw, gy_raw = xy
+                    if abs(gx_raw / W - 0.5) < 1.5 and abs(gy_raw / H - 0.5) < 1.5:
+                        jump = math.hypot(gx_raw - last_x, gy_raw - last_y)
+                        if jump > MAX_JUMP and frame_n > 10:
+                            gx_raw = last_x + (gx_raw - last_x) * 0.3
+                            gy_raw = last_y + (gy_raw - last_y) * 0.3
+                        gx, gy = oef_screen(gx_raw, gy_raw, t=now)
+                        last_x, last_y = gx, gy
+                        gaze_valid = True
+                        conf = float(np.clip(max(gf.eye_quality_l,
+                                                 gf.eye_quality_r), 0.0, 1.0))
 
         if gaze_valid:
             _gaze_hist.append((gx / W, gy / H))
-            if now - last_osc >= osc_dt:
-                x_n = float(np.clip(gx / W, 0.0, 1.0))
-                y_n = float(np.clip(gy / H, 0.0, 1.0))
-                osc.send_gaze(x_n, y_n, 1.0)
-                last_osc = now
+        if (gaze_valid or holding) and now - last_osc >= osc_dt:
+            x_n = float(np.clip(gx / W, 0.0, 1.0))
+            y_n = float(np.clip(gy / H, 0.0, 1.0))
+            osc.send_gaze(x_n, y_n, conf if not holding else 0.0)
+            last_osc = now
 
         # Drift warning: if 3-second gaze variance is suspiciously low
         if len(_gaze_hist) == 180:
@@ -376,6 +403,8 @@ def _tracking_loop(est: GazeEstimatorV15, cam: AsyncCamera,
                     res["kappa_yaw_r"], res["kappa_pitch_r"],
                     r_eye_mm=res["r_eye_mm"],
                     iod_mm=res.get("iod_mm"),
+                    gain_yaw_l=res.get("gain_yaw_l"), gain_pitch_l=res.get("gain_pitch_l"),
+                    gain_yaw_r=res.get("gain_yaw_r"), gain_pitch_r=res.get("gain_pitch_r"),
                 )
 
     cv2.destroyAllWindows()
@@ -421,12 +450,16 @@ def main():
         print(f"[Kappa] Loaded: "
               f"L=({kappa['kappa_yaw_l']:.2f}°, {kappa['kappa_pitch_l']:.2f}°)  "
               f"R=({kappa['kappa_yaw_r']:.2f}°, {kappa['kappa_pitch_r']:.2f}°)  "
-              f"r_eye={kappa['r_eye_mm']:.1f}mm  iod={kappa.get('iod_mm', 90.0):.1f}mm")
+              f"r_eye={kappa['r_eye_mm']:.1f}mm  iod={kappa.get('iod_mm', 90.0):.1f}mm  "
+              f"gain L={kappa.get('gain_yaw_l', 1.0):.2f}/{kappa.get('gain_pitch_l', 1.0):.2f} "
+              f"R={kappa.get('gain_yaw_r', 1.0):.2f}/{kappa.get('gain_pitch_r', 1.0):.2f}")
         est.set_kappa(
             kappa["kappa_yaw_l"], kappa["kappa_pitch_l"],
             kappa["kappa_yaw_r"], kappa["kappa_pitch_r"],
             r_eye_mm=kappa["r_eye_mm"],
             iod_mm=kappa.get("iod_mm"),
+            gain_yaw_l=kappa.get("gain_yaw_l"), gain_pitch_l=kappa.get("gain_pitch_l"),
+            gain_yaw_r=kappa.get("gain_yaw_r"), gain_pitch_r=kappa.get("gain_pitch_r"),
         )
     else:
         print("[Kappa] Running 5-point calibration...")
@@ -437,6 +470,8 @@ def main():
                 kappa["kappa_yaw_r"], kappa["kappa_pitch_r"],
                 r_eye_mm=kappa["r_eye_mm"],
                 iod_mm=kappa.get("iod_mm"),
+                gain_yaw_l=kappa.get("gain_yaw_l"), gain_pitch_l=kappa.get("gain_pitch_l"),
+                gain_yaw_r=kappa.get("gain_yaw_r"), gain_pitch_r=kappa.get("gain_pitch_r"),
             )
 
     _tracking_loop(est, cam, screen, osc, W, H, args)

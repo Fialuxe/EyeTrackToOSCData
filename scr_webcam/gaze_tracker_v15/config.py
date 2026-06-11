@@ -40,7 +40,8 @@ CORNEAL_REFRACTION_ENABLED = True
 ELLIPSE_UNPROJECT_ASPECT_MIN = 0.90
 
 # ── F6: Hybrid 3D appearance component ───────────────────────────────
-APPEARANCE_ENABLED  = False   # enabled automatically if model file is found
+APPEARANCE_ENABLED  = True    # master switch; F6 activates only if this is
+                              # True AND ~/.gaze_v15/appearance.onnx exists
 APPEARANCE_CROP_SIZE = 48     # normalized eye crop size (px)
 
 # ── Outlier rejection ─────────────────────────────────────────────────
@@ -69,6 +70,17 @@ IRIS_DEV_MAX_RATIO  = 7.0
 EAR_BLINK_REFERENCE = 0.15
 EAR_OPEN_REFERENCE  = 0.28
 BLINK_HOLD_MS       = 150
+# v16: after the eye reopens, keep holding the last gaze briefly while the
+# iris detection re-stabilises (eyelid still partially covers the iris).
+BLINK_REOPEN_SUPPRESS_MS = 120
+
+# ── F8: Saccade gating (v16) ──────────────────────────────────────────
+# Two-state machine on screen-space gaze velocity (screen fractions / sec).
+# Fixation: heavy smoothing (OEF_SCREEN_MINCUTOFF). Saccade: responsive cutoff.
+# Hysteresis (ON > OFF) prevents chatter at the boundary.
+SACCADE_VEL_ON_FRAC   = 0.45   # enter saccade above this velocity
+SACCADE_VEL_OFF_FRAC  = 0.18   # return to fixation below this velocity
+SACCADE_MINCUTOFF_HZ  = 4.5    # mincutoff while in saccade state
 
 # ── One Euro Filter — sphere model angles ────────────────────────────
 OEF_MINCUTOFF_HZ = 1.2

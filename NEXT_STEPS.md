@@ -1,99 +1,138 @@
-# v15 Development — Next Steps
+# v16 Development — Status & Next Steps
 
-**Last updated:** 2026-06-10  
-**Branch:** `features/water_lfia`
+**Last updated:** 2026-06-11
+**Branch:** `master`
 
 ---
 
-## Current Status
+## ⚠️ Measurement baseline changed (read first)
 
-v15 geometric pipeline is complete and evaluated. All sign bugs fixed.
+All v14/v15 numbers in old docs (16.63°, 20.36°, …) were measured on a
+different machine (`C:/Users/mtaku`). On THIS machine MediaPipe detects ~1.8×
+more faces (123k vs 69k successes on MPIIGaze), so **cross-machine numbers are
+not comparable**. The baseline used below: **v15-as-committed = 14.78°**
+zero-shot on the full MPIIGaze original set, this PC.
 
-### Eval results (MPIIGaze, zero-shot, no calibration)
+Dataset: `C:/Users/takum/datasets/MPIIGaze` (downloaded 2026-06-11, public,
+non-commercial research use only).
 
-| Config | Mean error |
-|---|---|
-| v14 baseline | 20.36° |
-| v15 geometric (F1+F3+F5) | **16.63°** (−18%) |
+---
 
-Every subject improved. No regressions.
+## v16 results (2026-06-11, this PC, full MPIIGaze)
 
-### What's implemented in `scr_webcam/gaze_tracker_v15/`
+### Ablation (zero-shot, leave-one-feature-out, fixed-F1 code)
 
-| Feature | File | Status |
+| Config | Mean error | Marginal contribution |
 |---|---|---|
-| F1: Iris ellipse 3D unprojection (Świrski 2013) | geometry.py | ✅ Done |
-| F3: Corneal refraction correction (Dierkes 2019) | geometry.py | ✅ Done |
-| F4: IOD simultaneous estimation in calibration | calibrate.py | ✅ Done |
-| F5: Ocular counter-rolling aware kappa | geometry.py | ✅ Done |
-| F6: Hybrid CNN residual (appearance.py) | appearance.py | ✅ Implemented, needs training |
-| eval_gaze.py v15 mode + ablation flags | eval_gaze.py | ✅ Done |
-| train_appearance.py (MPIIFaceGaze loader) | train_appearance.py | ✅ Done |
+| full (F1+F3+F5) | 14.74° | — |
+| no_f1 | 14.74° | **F1: 0.00°** |
+| no_f3 | 17.48° | **F3: −2.74°** |
+| no_f5 | 14.76° | **F5: 0.02°** |
+
+### Per-subject calibrated (`eval_gaze.py --calib_n`, the operating mode)
+
+| Config | offset model (K=10) | affine model (K=10) | affine (K=30) |
+|---|---|---|---|
+| full  | 11.47° | **11.05°** | **10.31°** |
+| no_f3 | 11.92° | 11.09° | — |
+
+(weighted over samples; unweighted-over-subject means ~0.3-0.7° lower)
+
+### What this means
+
+1. **F1 and F5 contribute nothing measurable** at webcam resolution.
+2. **F3 is NOT corneal refraction physics — it is a global gain hack.**
+   The physically correct direction (rotating gaze AWAY from the optical
+   axis, α·n per Dierkes 2019) makes things much WORSE (12k-subset test:
+   current 19.07° / inverted 29.59° / off 23.40° zero-shot). The pipeline
+   systematically OVERESTIMATES gaze angles; F3's α/n shrink (≈×0.75)
+   happens to cancel that. Under per-subject gain calibration F3 becomes
+   irrelevant (11.05° vs 11.09°).
+3. **The gain bias is why live calibration railed kappa to ±12°** (both
+   the user's saved v15 calibration AND a fresh 2026-06-11 attempt): a
+   constant kappa offset cannot absorb a gain error, and the v15
+   gaze_local-storage fix had (correctly) removed r_eye's accidental role
+   as a gain knob, leaving NO gain DOF in the fit.
+   → **v16 adds explicit per-eye angular gains (g_yaw, g_pitch) to the
+   joint calibration** (6-var L-BFGS-B, bounds 0.5–1.6, kappa.json v4).
+
+---
+
+## Bugs found & fixed in v16 (2026-06-11)
+
+1. **F1 was numerically dead**: the viewing cone was built in PIXEL
+   coordinates, so for ~10 px irises the eigenvalues collapsed
+   (6469 vs −2e−12, below machine noise) and the recovered normal was
+   garbage → rejected → sphere fallback nearly always. Also the normal
+   extraction used raw eigenvectors; the correct Safaee-Rad solution is
+   n = ±g·e1 ± h·e3. Fixed (normalized coords + proper formula,
+   roundtrip error 0.00° in tests). MPII zero-shot unchanged (14.78→14.82,
+   ellipse quality is the limiter) but F1 is now mathematically sound.
+2. **Live tracking crashed within seconds**: `gaze.py` `_compute_gaze_ray`
+   returned 2 values on the iris-radius sanity path, 3 elsewhere
+   (`ValueError: not enough values to unpack`). The MPII eval never hit
+   this path, so it shipped unnoticed.
+3. **F6 could never activate**: `APPEARANCE_ENABLED=False` default and
+   nothing set it True on model load. Now it's a master switch
+   (default True) and the model activates iff the ONNX file exists.
+4. **F6, when force-deployed, silently REPLACES the geometric pipeline**
+   (yaw_corr = yaw + (model − yaw) = model). Trained on MPIIGaze normalized
+   crops it is out-of-domain for live webcam input and corrupted both live
+   pointing and a calibration session (LOO on that session: 23° mean even
+   after affine fitting). → model parked at `~/.gaze_v15/appearance.onnx.disabled`,
+   do NOT deploy for live use until LOSO-validated.
+5. **kappa.json bound-stuck calibration** (kappa_pitch −12.0 both eyes,
+   r_eye 14.0, iod 75.0 — every variable railed) was saved by v15 — root
+   cause = missing gain DOF (see above). v16 rejects bound-railed fits with
+   a warning and falls back to defaults. Old file backed up at
+   `~/.gaze_v15/kappa_v15_boundbug.json.bak`.
+
+---
+
+## What's new in v16 (`scr_webcam/gaze_tracker_v15/`)
+
+| Feature | Where |
+|---|---|
+| Angular gain calibration (g_yaw, g_pitch per eye), kappa.json v4 | calibrate.py, gaze.py, main.py |
+| Kappa/gain bound-railing guard (reject + warn) | calibrate.py `_estimate_params_joint` |
+| OCR-consistent calibration residual (uses roll_deg like the tracker) | calibrate.py |
+| Blink hold + post-reopen suppression + OEF derivative reset | main.py, filter.py |
+| F8 saccade gating (`SaccadeGatedFilter2D`, hysteresis) | filter.py, main.py, config.py |
+| OSC confidence (real eye-quality, 0.0 during blink/hold) | main.py |
+| Calibration JSONL session log → `eval_gaze.py --mode loo` | calibrate.py `_write_calib_log` |
+| Per-subject calibrated MPII eval (`--calib_n/--calib_model/--calib_from`) + prediction dumps `mpii_pred_*.csv` | eval_gaze.py |
+| MPIIGaze `.mat` loader + GPU training + `--max_samples` | train_appearance.py |
+| Unit tests (38): F1 roundtrip/sign, F3 Snell, F5 OCR, screen/depth, joint-fit gain & bound regression, F8 state machine, blink reset, JSONL schema | tests/ |
+
+Run tests: `python -m pytest tests/ -q`
 
 ---
 
 ## What to do next
 
-### 1. Per-feature ablation (priority: medium)
-Identify how much F1, F3, F5 each contribute individually.
-Run these three in parallel (~20 min each):
-
-```bash
-python eval_gaze.py --mode mpii --version v15 --no_f3 --no_f5 \
-  --dataset C:/Users/mtaku/datasets/MPIIGaze/MPIIGaze --width 1280 --height 720 --no_plot
-
-python eval_gaze.py --mode mpii --version v15 --no_f1 --no_f5 \
-  --dataset C:/Users/mtaku/datasets/MPIIGaze/MPIIGaze --width 1280 --height 720 --no_plot
-
-python eval_gaze.py --mode mpii --version v15 --no_f1 --no_f3 \
-  --dataset C:/Users/mtaku/datasets/MPIIGaze/MPIIGaze --width 1280 --height 720 --no_plot
+### 1. Live validation with gain calibration (needs a human)
 ```
+python -m scr_webcam.gaze_tracker_v15 --calibrate --preview
+```
+Expect: `[Calib] Eye L: ... gain=(0.7x, 0.8x)`-ish values, NO bound warnings.
+Then check pointing accuracy visually, and run LOO on the new session log:
+`python eval_gaze.py --mode loo` (uses latest `logs/calib_*.jsonl`).
 
-Results go to `mpii_eval_v15_*_original.csv`.
+### 2. Decide F3's fate
+Keep enabled for zero-shot benchmark comparability, but it is a gain proxy,
+not refraction. For papers: do not cite it as Dierkes-style correction; with
+gain calibration in place it can likely be removed entirely (re-run ablation
+after gain-calibrated live numbers exist).
 
-### 2. Calibrated LOO eval (priority: high — this is the UIST number)
-The zero-shot 16.63° will be much lower with calibration.
-The LOO eval uses per-subject calibration from within the dataset.
-Check `eval_gaze.py --mode loo --version v15` — may need to wire up v15 in the LOO path.
+### 3. Accuracy frontier (calibrated ~10–11° is detection-noise dominated)
+- F7 temporal bundle adjustment (eye-center estimation over a sliding window)
+- Better iris ellipse quality (the reason F1 contributes 0)
+- F6 properly: leave-one-subject-out training → citable hybrid number;
+  domain adaptation before any live deployment
 
-### 3. CNN training — F6 (priority: low, optional)
-You have MPIIGaze `Data/Normalized/p00/day01.mat` etc. but `train_appearance.py`
-currently expects MPIIFaceGaze (`.label` + `.jpg` crops format).
-Two options:
-  a. Download MPIIFaceGaze separately (~1.6 GB, ETH registration required)
-  b. Add a `.mat` loader to `train_appearance.py` for the data you already have
-
-Once trained, copy `models/appearance_v15.onnx` to `~/.gaze_v15/appearance.onnx`
-and F6 activates automatically at runtime.
-
-### 4. Unit tests (priority: low)
-`tests/test_geometry_v15.py` — covers ellipse unprojection, corneal refraction, OCR round-trip.
-Not written yet.
-
-### 5. Live demo validation
-`python -m scr_webcam.gaze_tracker_v15 --calibrate`
-Run the v15 tracker live and check gaze drift visually after calibration.
-
----
-
-## Key bugs that were fixed this session (do not re-introduce)
-
-1. **F1 sign**: `iris_gaze_from_ellipse` was returning `-best_n` instead of `best_n`.
-   The iris normal toward camera IS the gaze direction (v14 sign convention: gaze has negative z).
-   Fixed in `scr_webcam/gaze_tracker_v15/geometry.py` line ~204.
-
-2. **F3 sign**: `apply_corneal_refraction` used `cos(-delta), sin(-delta)`,
-   rotating gaze AWAY from optical axis. Fixed to `cos(delta), sin(delta)`.
-   Fixed in `scr_webcam/gaze_tracker_v15/geometry.py` line ~104.
-
-3. **F6 training**: `train_appearance.py` was using `geos = [yaw/90, pitch/90]` (same as target),
-   making the optimal model a passthrough. Fixed to `geos = [0, 0]`.
-   `appearance.py` `predict()` now computes delta as `model_output_degrees - geometric_estimate`.
-
----
-
-## Eval CSV files in repo root
-
-- `mpii_eval_v14_original.csv` — v14 baseline (20.36°)
-- `mpii_eval_v15_full_original.csv` — v15 fixed geometric (16.63°)
-- `mpii_eval_v15_no_f1_no_f3_no_f5_original.csv` — v15 port check (20.27° ≈ v14)
+### 4. Housekeeping
+- CSVs in repo root: `mpii_eval_*` (errors), `mpii_pred_*` (per-sample
+  predictions; enables `--calib_from` without re-running the pipeline),
+  `*_oldF1_thisPC.csv` = pre-F1-fix baseline.
+- `models/appearance_v15.{pth,onnx}` = trained F6 (MPIIGaze-contaminated,
+  wiring-check only).

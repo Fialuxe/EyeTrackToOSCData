@@ -144,13 +144,18 @@ def iris_gaze_from_ellipse(semi_a: float, semi_b: float, angle_deg: float,
                             r_eye_mm: float) -> np.ndarray | None:
     """Recover 3D gaze direction from an observed iris ellipse.
 
-    Algorithm (Safaee-Rad 1992 / Świrski & Dodgson 2013 simplified):
-      1. Build 2D conic C from ellipse parameters.
-      2. Backproject: Q = K^{-T} · C · K^{-1}  (spatial conic / pencil of planes).
-      3. Eigendecompose Q: eigenvectors with negative eigenvalues give the two
-         candidate circle-plane normals.
-      4. Disambiguate: choose the normal whose inverse points toward the screen
-         (consistent with face-forward gaze).
+    Algorithm (Safaee-Rad 1992 / Świrski & Dodgson 2013):
+      1. Convert the ellipse to NORMALIZED camera coordinates (divide by focal).
+         Building the cone in pixel coordinates loses the tiny eigenvalues to
+         cancellation for small irises (~10 px) and yields garbage normals.
+      2. The conic of the normalized ellipse IS the viewing-cone matrix Q for
+         rays (x, y, 1).
+      3. Eigendecompose Q (signature +,+,−). The circle-plane normal is the
+         Safaee-Rad combination  n = ±g·e1 ± h·e3  with
+         g = sqrt((λ1−λ2)/(λ1−λ3)),  h = sqrt((λ2−λ3)/(λ1−λ3)),
+         λ1 ≥ λ2 > 0 > λ3.  (Raw eigenvectors are NOT the normals.)
+      4. Disambiguate: choose the candidate most aligned with the direction
+         from the eye centre toward the camera.
 
     Returns unit gaze direction in camera space, or None (fall back to sphere-ray).
     """
@@ -160,27 +165,42 @@ def iris_gaze_from_ellipse(semi_a: float, semi_b: float, angle_deg: float,
     aspect = semi_b / semi_a
     if aspect > config.ELLIPSE_UNPROJECT_ASPECT_MIN:
         return None
-
-    conic = _ellipse_to_conic(cx_px, cy_px, semi_a, semi_b, angle_deg)
-    if conic is None:
+    if focal <= 0:
         return None
 
-    K = np.array([[focal, 0.0,   img_cx],
-                  [0.0,   focal, img_cy],
-                  [0.0,   0.0,   1.0  ]], dtype=np.float64)
-    K_inv = np.linalg.inv(K)
-    Q = K_inv.T @ conic @ K_inv
+    # Cone matrix in normalized camera coordinates (uniform x/y scaling keeps
+    # the ellipse an ellipse with the same orientation angle)
+    Q = _ellipse_to_conic((cx_px - img_cx) / focal, (cy_px - img_cy) / focal,
+                          semi_a / focal, semi_b / focal, angle_deg)
+    if Q is None:
+        return None
 
-    eigenvalues, eigenvectors = np.linalg.eigh(Q)
+    eigenvalues, eigenvectors = np.linalg.eigh(Q)   # ascending
 
-    # Collect candidate normals from eigenvectors with negative eigenvalues
+    # A real viewing cone has exactly one eigenvalue of opposite sign.
+    # Normalize to the (+, +, −) convention.
+    if int(np.sum(eigenvalues < 0)) == 2:
+        eigenvalues = -eigenvalues
+        order = np.argsort(eigenvalues)
+        eigenvalues  = eigenvalues[order]
+        eigenvectors = eigenvectors[:, order]
+
+    lam3 = eigenvalues[0]; e3 = eigenvectors[:, 0]
+    lam2 = eigenvalues[1]
+    lam1 = eigenvalues[2]; e1 = eigenvectors[:, 2]
+    if not (lam3 < 0.0 < lam2) or (lam1 - lam3) < 1e-12:
+        return None
+
+    g = math.sqrt(max((lam1 - lam2) / (lam1 - lam3), 0.0))
+    h = math.sqrt(max((lam2 - lam3) / (lam1 - lam3), 0.0))
+
     candidates = []
-    for i, lam in enumerate(eigenvalues):
-        if lam < 0:
-            n_vec = eigenvectors[:, i].copy()
-            n_vec /= np.linalg.norm(n_vec) + 1e-9
-            candidates.append(n_vec)
-            candidates.append(-n_vec)
+    for s1 in (1.0, -1.0):
+        for s3 in (1.0, -1.0):
+            n_vec = s1 * g * e1 + s3 * h * e3
+            nrm = np.linalg.norm(n_vec)
+            if nrm > 1e-9:
+                candidates.append(n_vec / nrm)
 
     if not candidates:
         return None

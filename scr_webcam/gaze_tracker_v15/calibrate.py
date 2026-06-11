@@ -57,15 +57,16 @@ def save_screen_config(diagonal_inch, asp_w, asp_h, bezel_mm, depth_mm):
     print(f"[Setup] Screen config saved to {_SCREEN_JSON}")
 
 
-# ── Kappa persistence (version 3) ────────────────────────────────────
+# ── Kappa persistence (version 4) ────────────────────────────────────
 
 def load_kappa() -> dict | None:
-    """Return dict with kappa_yaw_l/r, kappa_pitch_l/r, r_eye_mm, iod_mm or None."""
+    """Return dict with kappa_yaw_l/r, kappa_pitch_l/r, r_eye_mm, iod_mm,
+    gain_yaw_l/r, gain_pitch_l/r or None."""
     if not _KAPPA_JSON.exists():
         return None
     try:
         d = json.loads(_KAPPA_JSON.read_text())
-        if d.get("version") == 3:
+        if d.get("version") in (3, 4):
             return {
                 "r_eye_mm":      float(d["r_eye_mm"]),
                 "kappa_yaw_l":   float(d["kappa_yaw_l"]),
@@ -73,6 +74,11 @@ def load_kappa() -> dict | None:
                 "kappa_yaw_r":   float(d["kappa_yaw_r"]),
                 "kappa_pitch_r": float(d["kappa_pitch_r"]),
                 "iod_mm":        float(d["iod_mm"]),
+                # v4 adds angular gains; v3 files fall back to 1.0
+                "gain_yaw_l":    float(d.get("gain_yaw_l",   1.0)),
+                "gain_pitch_l":  float(d.get("gain_pitch_l", 1.0)),
+                "gain_yaw_r":    float(d.get("gain_yaw_r",   1.0)),
+                "gain_pitch_r":  float(d.get("gain_pitch_r", 1.0)),
             }
         if d.get("version") == 2:
             return {
@@ -99,21 +105,27 @@ def load_kappa() -> dict | None:
 def save_kappa(r_eye_mm: float,
                kappa_yaw_l: float, kappa_pitch_l: float,
                kappa_yaw_r: float, kappa_pitch_r: float,
-               iod_mm: float = None):
+               iod_mm: float = None,
+               gain_yaw_l: float = 1.0, gain_pitch_l: float = 1.0,
+               gain_yaw_r: float = 1.0, gain_pitch_r: float = 1.0):
     _CONFIG_DIR.mkdir(parents=True, exist_ok=True)
     _iod = iod_mm if iod_mm is not None else config.IOD_MM
     _KAPPA_JSON.write_text(json.dumps({
-        "version":       3,
+        "version":       4,
         "r_eye_mm":      r_eye_mm,
         "kappa_yaw_l":   kappa_yaw_l,
         "kappa_pitch_l": kappa_pitch_l,
         "kappa_yaw_r":   kappa_yaw_r,
         "kappa_pitch_r": kappa_pitch_r,
         "iod_mm":        _iod,
+        "gain_yaw_l":    gain_yaw_l,
+        "gain_pitch_l":  gain_pitch_l,
+        "gain_yaw_r":    gain_yaw_r,
+        "gain_pitch_r":  gain_pitch_r,
     }, indent=2))
     print(f"[Calib] kappa saved: "
-          f"L=({kappa_yaw_l:+.2f}°, {kappa_pitch_l:+.2f}°)  "
-          f"R=({kappa_yaw_r:+.2f}°, {kappa_pitch_r:+.2f}°)  "
+          f"L=({kappa_yaw_l:+.2f}°, {kappa_pitch_l:+.2f}°, g={gain_yaw_l:.2f}/{gain_pitch_l:.2f})  "
+          f"R=({kappa_yaw_r:+.2f}°, {kappa_pitch_r:+.2f}°, g={gain_yaw_r:.2f}/{gain_pitch_r:.2f})  "
           f"r_eye={r_eye_mm:.1f}mm  iod={_iod:.1f}mm  → {_KAPPA_JSON}")
 
 
@@ -216,18 +228,34 @@ def _estimate_params_joint(samples: list,
     from scipy.optimize import minimize
 
     try:
-        from .geometry import iris_sphere_gaze, apply_kappa, ray_to_screen_frac, fuse_depth
+        from .geometry import (iris_sphere_gaze, apply_kappa_with_ocr,
+                               ray_to_screen_frac, fuse_depth)
     except ImportError:
-        from geometry import iris_sphere_gaze, apply_kappa, ray_to_screen_frac, fuse_depth
+        from geometry import (iris_sphere_gaze, apply_kappa_with_ocr,
+                              ray_to_screen_frac, fuse_depth)
 
     n_dir = np.cross(e_x / np.linalg.norm(e_x), e_y / np.linalg.norm(e_y))
     n_dir /= np.linalg.norm(n_dir)
+
+    def _yp_from_dir(d):
+        yaw   = math.degrees(math.atan2(d[0], -d[2]))
+        pitch = math.degrees(math.atan2(d[1], math.hypot(d[0], d[2])))
+        return yaw, pitch
+
+    def _dir_from_yp(yaw_deg, pitch_deg):
+        y = math.radians(yaw_deg)
+        p = math.radians(pitch_deg)
+        return np.array([math.sin(y) * math.cos(p),
+                         math.sin(p),
+                         -math.cos(y) * math.cos(p)])
 
     def _residual(params, eye_samples):
         r_eye   = float(params[0])
         ky      = float(params[1])
         kp      = float(params[2])
         iod_mm  = float(params[3])
+        g_yaw   = float(params[4])
+        g_pitch = float(params[5])
 
         total = 0.0
         for s in eye_samples:
@@ -259,7 +287,17 @@ def _estimate_params_joint(samples: list,
             # between calibration (sphere-only) and tracking (ellipse preferred).
             gaze_local = s["gaze_local"] if s.get("gaze_local") is not None else gaze_local_sphere
 
-            gl_k = apply_kappa(gaze_local, ky, kp)
+            # v16: angular gains. The pipeline systematically overestimates
+            # gaze angles (MPII 2026-06-11: disabling the F3 angle-shrink hack
+            # worsens zero-shot 14.74°→17.48°); without a gain DOF the fit
+            # rails kappa/r_eye/iod to their bounds trying to compensate.
+            yaw0, pitch0 = _yp_from_dir(gaze_local)
+            gl_gain = _dir_from_yp(g_yaw * yaw0, g_pitch * pitch0)
+
+            # v16: use the OCR-aware kappa exactly like the tracker (gaze.py)
+            # does — a plain apply_kappa here re-opens the calibration/tracking
+            # mismatch if the user's head is rolled during calibration.
+            gl_k = apply_kappa_with_ocr(gl_gain, ky, kp, s.get("roll_deg", 0.0))
             gc_k = s["R_head"] @ gl_k
             n = np.linalg.norm(gc_k)
             if n < 1e-9:
@@ -273,7 +311,8 @@ def _estimate_params_joint(samples: list,
     left_samp  = [s for s in samples if s["eye"] == "L"]
     right_samp = [s for s in samples if s["eye"] == "R"]
 
-    bounds = [(10.0, 14.0), (-12.0, 12.0), (-12.0, 12.0), (75.0, 105.0)]
+    bounds = [(10.0, 14.0), (-12.0, 12.0), (-12.0, 12.0), (75.0, 105.0),
+              (0.5, 1.6), (0.5, 1.6)]   # v16: gain_yaw, gain_pitch
 
     results = {}
     for tag, samp in [("l", left_samp), ("r", right_samp)]:
@@ -281,19 +320,42 @@ def _estimate_params_joint(samples: list,
             continue
         best_res = None
         for r0 in (11.0, 12.0, 13.0):
-            x0t = [r0, config.KAPPA_YAW_DEG, config.KAPPA_PITCH_DEG, config.IOD_MM]
-            res = minimize(_residual, x0t, args=(samp,),
-                           bounds=bounds, method="L-BFGS-B",
-                           options={"maxiter": 200, "ftol": 1e-10})
-            if best_res is None or res.fun < best_res.fun:
-                best_res = res
+            for g0 in (1.0, 0.75):     # second start near the observed ~25% shrink
+                x0t = [r0, config.KAPPA_YAW_DEG, config.KAPPA_PITCH_DEG,
+                       config.IOD_MM, g0, g0]
+                res = minimize(_residual, x0t, args=(samp,),
+                               bounds=bounds, method="L-BFGS-B",
+                               options={"maxiter": 300, "ftol": 1e-10})
+                if best_res is None or res.fun < best_res.fun:
+                    best_res = res
         if best_res is not None:
+            r_fit, ky_fit, kp_fit, iod_fit, gy_fit, gp_fit = best_res.x
+            # v16 guard: a kappa or gain pinned to its optimisation bound is
+            # implausible and was the symptom of the sphere/ellipse-mismatch
+            # bug. Reject this eye rather than save a broken calibration.
+            KAPPA_BOUND, EDGE = 12.0, 0.5
+            if (KAPPA_BOUND - abs(ky_fit)) < EDGE or (KAPPA_BOUND - abs(kp_fit)) < EDGE:
+                print(f"[Calib] WARNING: Eye {tag.upper()} kappa hit the ±{KAPPA_BOUND:.0f}° "
+                      f"bound (yaw={ky_fit:+.2f}°, pitch={kp_fit:+.2f}°) — rejecting this "
+                      f"eye's fit. Check head pose / lighting and recalibrate.")
+                continue
+            G_EDGE = 0.02
+            if (gy_fit - bounds[4][0]) < G_EDGE or (bounds[4][1] - gy_fit) < G_EDGE \
+               or (gp_fit - bounds[5][0]) < G_EDGE or (bounds[5][1] - gp_fit) < G_EDGE:
+                print(f"[Calib] WARNING: Eye {tag.upper()} gain hit its bound "
+                      f"(g_yaw={gy_fit:.2f}, g_pitch={gp_fit:.2f}) — rejecting this "
+                      f"eye's fit. Check screen setup (size/distance) and recalibrate.")
+                continue
+            if (r_fit - bounds[0][0]) < 0.05 or (bounds[0][1] - r_fit) < 0.05:
+                print(f"[Calib] NOTE: Eye {tag.upper()} r_eye={r_fit:.1f}mm sits at its "
+                      f"bound — depth scale may be off.")
             results[tag] = best_res.x
             print(f"[Calib] Eye {tag.upper()}: "
                   f"r_eye={best_res.x[0]:.1f}mm  "
                   f"kappa_yaw={best_res.x[1]:+.2f}°  "
                   f"kappa_pitch={best_res.x[2]:+.2f}°  "
                   f"iod={best_res.x[3]:.1f}mm  "
+                  f"gain=({best_res.x[4]:.2f}, {best_res.x[5]:.2f})  "
                   f"(residual={best_res.fun:.4f})")
 
     if not results:
@@ -316,7 +378,37 @@ def _estimate_params_joint(samples: list,
         "kappa_yaw_r":   float(r[1]),
         "kappa_pitch_r": float(r[2]),
         "iod_mm":        iod_mm,
+        "gain_yaw_l":    float(l[4]),
+        "gain_pitch_l":  float(l[5]),
+        "gain_yaw_r":    float(r[4]),
+        "gain_pitch_r":  float(r[5]),
     }
+
+
+def _write_calib_log(frame_logs: list, screen_w: int, screen_h: int):
+    """Write the calibration session as JSONL for eval_gaze.py --mode loo.
+
+    Schema matches eval_gaze.load_jsonl / _dirs_from_frame:
+      {"type": "session_start", "screen_w": ..., "screen_h": ...}
+      {"type": "frame", "corner_idx": ..., "target_px": [x, y],
+       "ray_l_dir": [...], "ray_r_dir": [...]}
+    """
+    if not frame_logs:
+        return
+    try:
+        log_dir = Path("logs")
+        log_dir.mkdir(exist_ok=True)
+        path = log_dir / time.strftime("calib_%Y%m%d_%H%M%S.jsonl")
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "session_start", "version": "v15",
+                                "screen_w": screen_w, "screen_h": screen_h,
+                                "ts": time.time()}) + "\n")
+            for rec in frame_logs:
+                f.write(json.dumps(rec) + "\n")
+        print(f"[Calib] Session log saved → {path}  "
+              f"(evaluate: python eval_gaze.py --mode loo --log {path})")
+    except OSError as e:
+        print(f"[Calib] Could not write session log: {e}")
 
 
 # ── 5-point kappa calibration ─────────────────────────────────────────
@@ -341,8 +433,9 @@ def run_kappa_calibration(est, cam, screen: ScreenPlane,
         (1.0 - m, 1.0 - m, "Bottom-Right"),
     ]
 
-    WIN      = "GazeTracker v15 — Kappa Calibration"
-    all_samp = []
+    WIN        = "GazeTracker v15 — Kappa Calibration"
+    all_samp   = []
+    frame_logs = []   # v16: JSONL records for eval_gaze.py --mode loo
 
     cv2.namedWindow(WIN, cv2.WND_PROP_FULLSCREEN)
     cv2.setWindowProperty(WIN, cv2.WND_PROP_FULLSCREEN, cv2.WINDOW_FULLSCREEN)
@@ -414,6 +507,9 @@ def run_kappa_calibration(est, cam, screen: ScreenPlane,
                     "img_w":      frame.shape[1],
                     "img_h":      frame.shape[0],
                     "focal":      est.focal_px,
+                    # v16: head roll so the residual can apply the same
+                    # OCR-aware kappa as the tracker.
+                    "roll_deg":   gf.head_roll_deg,
                     # Pre-kappa head-local gaze direction from the actual tracker method
                     # (F1 ellipse or sphere fallback). Using this avoids sphere/ellipse
                     # mismatch that drives kappa_pitch to its bound.
@@ -422,12 +518,23 @@ def run_kappa_calibration(est, cam, screen: ScreenPlane,
 
             _samp(gf.iris_cx_l, gf.iris_cy_l, gf.iris_r_l, "left",  gf.gaze_local_l)
             _samp(gf.iris_cx_r, gf.iris_cy_r, gf.iris_r_r, "right", gf.gaze_local_r)
+
+            # v16: JSONL frame log for LOO evaluation (eval_gaze.py --mode loo)
+            rec = {"type": "frame", "corner_idx": pt_idx, "corner_name": lbl,
+                   "target_px": [tx_px, ty_px]}
+            if gf.gaze_rays.left is not None:
+                rec["ray_l_dir"] = [float(v) for v in gf.gaze_rays.left.direction]
+            if gf.gaze_rays.right is not None:
+                rec["ray_r_dir"] = [float(v) for v in gf.gaze_rays.right.direction]
+            frame_logs.append(rec)
             n_frames += 1
 
         all_samp.extend(samples)
         print(f"[Calib] Point {pt_idx + 1}/5 ({lbl}): {n_frames} frames")
 
     cv2.destroyWindow(WIN)
+
+    _write_calib_log(frame_logs, W, H)
 
     result = _estimate_params_joint(all_samp, P_TL, e_x, e_y)
     if result is None:
@@ -439,12 +546,16 @@ def run_kappa_calibration(est, cam, screen: ScreenPlane,
             "kappa_yaw_r":   config.KAPPA_YAW_DEG,
             "kappa_pitch_r": config.KAPPA_PITCH_DEG,
             "iod_mm":        config.IOD_MM,
+            "gain_yaw_l":    1.0, "gain_pitch_l": 1.0,
+            "gain_yaw_r":    1.0, "gain_pitch_r": 1.0,
         }
 
     save_kappa(result["r_eye_mm"],
                result["kappa_yaw_l"], result["kappa_pitch_l"],
                result["kappa_yaw_r"], result["kappa_pitch_r"],
-               iod_mm=result["iod_mm"])
+               iod_mm=result["iod_mm"],
+               gain_yaw_l=result["gain_yaw_l"], gain_pitch_l=result["gain_pitch_l"],
+               gain_yaw_r=result["gain_yaw_r"], gain_pitch_r=result["gain_pitch_r"])
     return result
 
 

@@ -115,6 +115,12 @@ class GazeEstimatorV15:
         self._kp_r = config.KAPPA_PITCH_DEG
         self._r_eye_mm = config.R_EYE_MM
         self._iod_mm   = config.IOD_MM
+        # v16: per-eye angular gains from calibration. The geometric pipeline
+        # has a systematic gain bias that a constant kappa offset cannot absorb
+        # (ablation 2026-06-11: it railed every calibration variable to its
+        # bound); these scale the pre-kappa (yaw, pitch) directly.
+        self._gy_l = self._gp_l = 1.0
+        self._gy_r = self._gp_r = 1.0
 
         oef_kw = dict(freq=60.0,
                       mincutoff=config.OEF_MINCUTOFF_HZ,
@@ -128,7 +134,12 @@ class GazeEstimatorV15:
         self._was_blinking = False
 
         self._appear_model = None
-        self._try_load_appearance()
+        # v16: APPEARANCE_ENABLED is the master switch (ablation: --no_appearance
+        # sets it False before init); the model still only activates if the
+        # ONNX file exists. Previously nothing ever set it True, so F6 could
+        # never fire even with a deployed model.
+        if config.APPEARANCE_ENABLED:
+            self._try_load_appearance()
 
         import mediapipe as mp
         self._mp_face = mp.solutions.face_mesh.FaceMesh(
@@ -160,7 +171,9 @@ class GazeEstimatorV15:
     def set_kappa(self, kappa_yaw_l: float, kappa_pitch_l: float,
                   kappa_yaw_r: float, kappa_pitch_r: float,
                   r_eye_mm: float = None,
-                  iod_mm: float = None):
+                  iod_mm: float = None,
+                  gain_yaw_l: float = None, gain_pitch_l: float = None,
+                  gain_yaw_r: float = None, gain_pitch_r: float = None):
         self._ky_l = kappa_yaw_l
         self._kp_l = kappa_pitch_l
         self._ky_r = kappa_yaw_r
@@ -169,6 +182,10 @@ class GazeEstimatorV15:
             self._r_eye_mm = r_eye_mm
         if iod_mm is not None:
             self._iod_mm = iod_mm
+        if gain_yaw_l   is not None: self._gy_l = gain_yaw_l
+        if gain_pitch_l is not None: self._gp_l = gain_pitch_l
+        if gain_yaw_r   is not None: self._gy_r = gain_yaw_r
+        if gain_pitch_r is not None: self._gp_r = gain_pitch_r
 
     @property
     def focal_px(self) -> float:
@@ -260,7 +277,7 @@ class GazeEstimatorV15:
         img_cy = img_h / 2.0
 
         def _compute_gaze_ray(iris_cx, iris_cy, iris_r, ellipse_params,
-                               socket_idx, oef, ky, kp):
+                               socket_idx, oef, ky, kp, gy=1.0, gp=1.0):
             """Compute gaze ray for one eye. Returns (GazeRay|None, method_str)."""
             sock_px = lm[socket_idx]
             sock_3d = np.column_stack([sock_px, np.zeros(len(sock_px))])
@@ -269,7 +286,7 @@ class GazeEstimatorV15:
             # Larger values mean a blink or a bad RANSAC fit on the eyelid.
             eye_w_px = float(np.linalg.norm(sock_px[0] - sock_px[1]))
             if iris_r > eye_w_px * 0.45 or iris_r < 2.0:
-                return None, "none"
+                return None, "none", None
 
             # Always run sphere model to get C_mm
             sphere_result = iris_sphere_gaze(
@@ -311,15 +328,26 @@ class GazeEstimatorV15:
                 gaze_local[1], math.sqrt(gaze_local[0]**2 + gaze_local[2]**2)))
             yaw_s, pitch_s = oef(yaw_r, pitch_r, t=t_now)
 
-            # Smoothed direction in head-local space
+            # Smoothed PRE-GAIN direction in head-local space. This is what
+            # gets stored in GazeFrame.gaze_local_* for calibration — the
+            # calibrator fits its own trial gains on it, so applying our
+            # current gains here would double-apply them.
             gl_s = np.array([
                 math.sin(math.radians(yaw_s)) * math.cos(math.radians(pitch_s)),
                 math.sin(math.radians(pitch_s)),
                 -math.cos(math.radians(yaw_s)) * math.cos(math.radians(pitch_s)),
             ])
 
-            # F5: OCR-aware kappa
-            gl_k = apply_kappa_with_ocr(gl_s, ky, kp, roll_deg)
+            # v16: calibrated angular gains (absorb the pipeline's systematic
+            # gain bias), then F5: OCR-aware kappa
+            yaw_g   = gy * yaw_s
+            pitch_g = gp * pitch_s
+            gl_g = np.array([
+                math.sin(math.radians(yaw_g)) * math.cos(math.radians(pitch_g)),
+                math.sin(math.radians(pitch_g)),
+                -math.cos(math.radians(yaw_g)) * math.cos(math.radians(pitch_g)),
+            ])
+            gl_k = apply_kappa_with_ocr(gl_g, ky, kp, roll_deg)
 
             # F6: optional appearance residual
             if self._appear_model is not None and config.APPEARANCE_ENABLED:
@@ -334,9 +362,9 @@ class GazeEstimatorV15:
                     crop = normalize_eye_crop(frame, lm, R_head, K_use, side=side,
                                               target_size=config.APPEARANCE_CROP_SIZE)
                     if crop is not None:
-                        d_yaw, d_pitch = self._appear_model.predict(crop, yaw_s, pitch_s)
-                        yaw_corr   = yaw_s  + d_yaw
-                        pitch_corr = pitch_s + d_pitch
+                        d_yaw, d_pitch = self._appear_model.predict(crop, yaw_g, pitch_g)
+                        yaw_corr   = yaw_g  + d_yaw
+                        pitch_corr = pitch_g + d_pitch
                         gl_s_corr  = np.array([
                             math.sin(math.radians(yaw_corr)) * math.cos(math.radians(pitch_corr)),
                             math.sin(math.radians(pitch_corr)),
@@ -360,11 +388,13 @@ class GazeEstimatorV15:
         if not is_blinking and eq_l > 0.1:
             ray_l, method_l, gl_l = _compute_gaze_ray(
                 icx_l, icy_l, ir_l, ell_l,
-                _L_SOCKET, self._oef_l, self._ky_l, self._kp_l)
+                _L_SOCKET, self._oef_l, self._ky_l, self._kp_l,
+                self._gy_l, self._gp_l)
         if not is_blinking and eq_r > 0.1:
             ray_r, method_r, gl_r = _compute_gaze_ray(
                 icx_r, icy_r, ir_r, ell_r,
-                _R_SOCKET, self._oef_r, self._ky_r, self._kp_r)
+                _R_SOCKET, self._oef_r, self._ky_r, self._kp_r,
+                self._gy_r, self._gp_r)
 
         return GazeFrame(
             gaze_rays      = GazeRays(left=ray_l, right=ray_r),

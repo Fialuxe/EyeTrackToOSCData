@@ -776,6 +776,112 @@ def _detect_mpii_layout(dataset_root):
     return None
 
 
+def _dir_to_yawpitch_deg(d):
+    """Camera-space unit direction → (yaw, pitch) degrees, project convention:
+    yaw = atan2(x, -z), pitch = atan2(y, hypot(x, z))."""
+    yaw   = math.degrees(math.atan2(d[0], -d[2]))
+    pitch = math.degrees(math.atan2(d[1], math.hypot(d[0], d[2])))
+    return yaw, pitch
+
+
+def _yawpitch_deg_to_dirs(yaw_deg: np.ndarray, pitch_deg: np.ndarray) -> np.ndarray:
+    """Vectorized inverse of _dir_to_yawpitch_deg → (N,3) unit directions."""
+    y = np.radians(yaw_deg)
+    p = np.radians(pitch_deg)
+    return np.stack([np.cos(p) * np.sin(y),
+                     np.sin(p),
+                     -np.cos(p) * np.cos(y)], axis=1)
+
+
+def _calibrated_report(preds_by_subj: dict, calib_n: int, repeats: int,
+                       label: str, model: str = "offset") -> float | None:
+    """Per-subject kappa-style bias calibration on MPIIGaze predictions.
+
+    For each subject: pick `calib_n` random samples, fit a per-subject
+    correction, apply it to the remaining samples and measure angular error.
+    Repeated `repeats` times to remove the dependence on which samples
+    were drawn.
+
+    model="offset": constant (Δyaw, Δpitch), median fit (mimics kappa-only).
+    model="affine": per-axis gain+offset gt ≈ a·pred + b, least squares
+                    (mimics the v16 live calibration with angular gains).
+
+    preds_by_subj: {subj: list of (pred_yaw, pred_pitch, gt_yaw, gt_pitch)}.
+    Returns overall sample-weighted calibrated mean error (deg) or None.
+    """
+    rng = np.random.default_rng(0)
+    per_subj = {}
+    weighted_sum, weighted_n = 0.0, 0
+
+    for subj in sorted(preds_by_subj):
+        arr = np.asarray(preds_by_subj[subj], dtype=np.float64)
+        n = len(arr)
+        if n < calib_n + 10:
+            print(f"    {subj}: skipped (only {n} samples)")
+            continue
+        rep_means = []
+        for _ in range(repeats):
+            idx  = rng.permutation(n)
+            cal  = idx[:calib_n]
+            test = idx[calib_n:]
+            if model == "affine":
+                corr = np.empty((len(test), 2))
+                for ax in (0, 1):
+                    A = np.stack([arr[cal, ax], np.ones(len(cal))], axis=1)
+                    coef, _, _, _ = np.linalg.lstsq(A, arr[cal, 2 + ax], rcond=None)
+                    corr[:, ax] = coef[0] * arr[test, ax] + coef[1]
+            else:
+                delta = np.median(arr[cal, 2:4] - arr[cal, 0:2], axis=0)
+                corr  = arr[test, 0:2] + delta[None, :]
+            d_pred = _yawpitch_deg_to_dirs(corr[:, 0], corr[:, 1])
+            d_gt   = _yawpitch_deg_to_dirs(arr[test, 2], arr[test, 3])
+            cosang = np.clip(np.sum(d_pred * d_gt, axis=1), -1.0, 1.0)
+            rep_means.append(float(np.mean(np.degrees(np.arccos(cosang)))))
+        per_subj[subj] = (float(np.mean(rep_means)), n - calib_n)
+        weighted_sum += per_subj[subj][0] * per_subj[subj][1]
+        weighted_n   += per_subj[subj][1]
+
+    if not per_subj:
+        print("[Calib-eval] No subject had enough samples")
+        return None
+
+    print(f"\n{'='*60}")
+    print(f" Per-subject calibrated evaluation ({label})")
+    print(f" calib_n={calib_n}  repeats={repeats}  model={model}")
+    print(f"{'='*60}")
+    for subj, (m, n_test) in sorted(per_subj.items()):
+        print(f"    {subj}: calibrated mean={m:.2f}°  (n_test={n_test})")
+    subj_mean = float(np.mean([m for m, _ in per_subj.values()]))
+    overall   = weighted_sum / weighted_n
+    print(f"{'-'*60}")
+    print(f"  Mean over subjects (unweighted) : {subj_mean:.2f} deg")
+    print(f"  Mean over samples  (weighted)   : {overall:.2f} deg")
+    print(f"{'='*60}")
+    return overall
+
+
+def run_calib_from(args):
+    """Offline per-subject calibrated evaluation from a prediction CSV
+    (written by run_mpii: subj,pred_yaw,pred_pitch,gt_yaw,gt_pitch)."""
+    path = pathlib.Path(args.calib_from)
+    if not path.exists():
+        sys.exit(f"[Calib-eval] Prediction CSV not found: {path}")
+    preds_by_subj = {}
+    with open(path, "r", encoding="utf-8") as f:
+        header = f.readline()
+        if not header.startswith("subj,"):
+            sys.exit(f"[Calib-eval] Not a prediction CSV (expected 'subj,...' header): {path}")
+        for line in f:
+            parts = line.strip().split(",")
+            if len(parts) != 5:
+                continue
+            preds_by_subj.setdefault(parts[0], []).append(
+                tuple(float(v) for v in parts[1:]))
+    calib_n = args.calib_n if args.calib_n > 0 else 5
+    _calibrated_report(preds_by_subj, calib_n, args.calib_repeats, path.stem,
+                       model=args.calib_model)
+
+
 def run_mpii(args):
     """Evaluate against MPIIGaze dataset."""
     if not _HAS_CV2:
@@ -841,6 +947,7 @@ def run_mpii(args):
     n_failed = 0
     n_total  = 0
     subjects_errors = {}
+    preds_by_subj   = {}   # v16: per-sample (pred_yaw, pred_pitch, gt_yaw, gt_pitch)
 
     max_imgs = args.max_images
 
@@ -891,6 +998,8 @@ def run_mpii(args):
         # Track per-subject error
         subj = pathlib.Path(img_path).parts[-3]  # e.g. "p00"
         subjects_errors.setdefault(subj, []).append(err)
+        preds_by_subj.setdefault(subj, []).append(
+            _dir_to_yawpitch_deg(pred_dir) + _dir_to_yawpitch_deg(gt_dir))
 
         n_total += 1
         if n_total % 500 == 0:
@@ -941,6 +1050,23 @@ def run_mpii(args):
         for e in errors:
             f.write(f"{e:.4f}\n")
     print(f"\n[MPII] Raw errors saved → {out_path}")
+
+    # v16: dump per-sample predictions so calibrated evaluations (--calib_from)
+    # can be re-run offline with any calib_n without re-running the pipeline.
+    pred_path = pathlib.Path(f"mpii_pred_{version}{ablation_tag}_{layout}.csv")
+    with open(pred_path, "w", encoding="utf-8") as f:
+        f.write("subj,pred_yaw,pred_pitch,gt_yaw,gt_pitch\n")
+        for subj in sorted(preds_by_subj):
+            for py, pp, gy, gp in preds_by_subj[subj]:
+                f.write(f"{subj},{py:.4f},{pp:.4f},{gy:.4f},{gp:.4f}\n")
+    print(f"[MPII] Per-sample predictions saved → {pred_path}")
+
+    # v16: per-subject kappa-style calibrated evaluation (the operating mode
+    # of the real tracker — the headline number for papers).
+    if getattr(args, "calib_n", 0) > 0:
+        _calibrated_report(preds_by_subj, args.calib_n, args.calib_repeats,
+                           f"{version}{ablation_tag}",
+                           model=getattr(args, "calib_model", "offset"))
 
     if _HAS_MPL and not args.no_plot:
         fig, ax = plt.subplots(figsize=(8, 4))
@@ -1293,6 +1419,20 @@ def _build_parser():
     p.add_argument("--flip_gaze", action="store_true",
                    help="Flip predicted gaze direction (fix sign convention)")
 
+    # v16: per-subject calibrated evaluation
+    p.add_argument("--calib_n", type=int, default=0,
+                   help="[mpii] Per-subject kappa calibration: fit a constant\n"
+                        "(yaw,pitch) offset on N random samples per subject and\n"
+                        "evaluate on the rest (0 = zero-shot only)")
+    p.add_argument("--calib_repeats", type=int, default=10,
+                   help="Random resamplings of the calibration set (default 10)")
+    p.add_argument("--calib_model", choices=["offset", "affine"], default="offset",
+                   help="Per-subject correction model: constant offset (kappa-only)\n"
+                        "or per-axis gain+offset (v16 live calibration)")
+    p.add_argument("--calib_from",
+                   help="Run the calibrated evaluation offline from an existing\n"
+                        "mpii_pred_*.csv (no pipeline run). Uses --calib_n/--calib_repeats")
+
     # Output
     p.add_argument("--no_plot", action="store_true",
                    help="Skip matplotlib plots")
@@ -1307,6 +1447,10 @@ def main():
     # Change to repo root so relative log paths work
     repo_root = pathlib.Path(__file__).parent
     os.chdir(repo_root)
+
+    if args.calib_from:
+        run_calib_from(args)
+        return
 
     if args.mode == "loo":
         run_loo(args)
